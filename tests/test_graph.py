@@ -288,6 +288,29 @@ def test_hadith_split_kafi_does_not_glue_bab_title():
     assert "هَبَطَ جَبْرَئِيلُ" in pieces[1][1]
 
 
+def test_wasail_short_ids_are_not_swallowed_as_footnotes():
+    """`[٥١٥] ٦ ـ` is a narration. `\\d` matches those digits, so the note
+    stripper used to delete the line and the previous hadith stayed open.
+    """
+    page = (
+        "[٥١٥] ٦ ـ محمد بن الحسن بإسناده عن أبيه قال سألت أبا عبدالله عن البئر.\n"
+        "\n"
+        "[١] في نسخة « مع » ( منه قده ).\n"
+        "\n"
+        "[٥١٦] ٧ ـ وقد سبق حديث محمد بن القاسم عن أبي الحسن في البئر يتوضأ منها.\n"
+    )
+    clean = strip_folklib_footnotes(page)
+    assert "[٥١٥]" in clean
+    assert "محمد بن الحسن" in clean
+    assert "في نسخة" not in clean
+    assert "[١]" not in clean
+    assert len(split_hadith_page(clean)) == 2
+    flushed, buf = consume_page("جلد 1 - صفحه 200", page, [], None, None)
+    assert buf is None
+    assert [row["marker"] for row in flushed] == ["[٥١٥] ٦ ـ", "[٥١٦] ٧ ـ"]
+    assert "البئر" in flushed[0]["hadith"]
+
+
 def test_hadith_split_wasail_bracket_headers():
     page = """أبواب احكام العشرة
 ١ ـ باب وجوب عشرة الناس
@@ -540,6 +563,12 @@ def test_classify_dns_connect_error_is_timeout():
 
     kind, ms = classify_provider_error(Exception("ConnectError: failed to resolve host"))
     assert kind == FailureKind.TIMEOUT
+
+    kind, ms = classify_provider_error(
+        Exception("Server disconnected without sending a response.")
+    )
+    assert kind == FailureKind.TIMEOUT
+    assert ms == 5_000
 
     kind, ms = classify_provider_error(
         Exception("[WinError 10013] An attempt was made to access a socket in a way "

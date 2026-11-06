@@ -263,9 +263,9 @@ class KeyPool:
                 return None
             reason = record["reason"]
             if reason == FailureKind.AUTH_INVALID.value:
-                if int(record["retry_at_ms"]) > now_ms:
-                    auth += 1
-                    continue
+                # if int(record["retry_at_ms"]) > now_ms:
+                #     auth += 1
+                #     continue
                 return None
             if reason == FailureKind.QUOTA_EXHAUSTED.value and self._quota_still_locked(
                 record, now_ms
@@ -306,10 +306,7 @@ class KeyPool:
             record = self.state.get_cooldown(key.id)
             if not record:
                 return None
-            if record["reason"] in {
-                FailureKind.QUOTA_EXHAUSTED.value,
-                FailureKind.AUTH_INVALID.value,
-            }:
+            if record["reason"] == FailureKind.QUOTA_EXHAUSTED.value:
                 continue
             times.append(int(record["retry_at_ms"]))
         return min(times) if times else None
@@ -488,8 +485,8 @@ class KeyPool:
         if kind == FailureKind.QUOTA_EXHAUSTED:
             now = int(time.time() * 1000)
             return max(60_000, next_pacific_midnight_ms(now) - now)
-        if kind == FailureKind.AUTH_INVALID:
-            return cfg.key_quota_cooldown_ms * 4
+        # if kind == FailureKind.AUTH_INVALID:
+        #     return cfg.key_quota_cooldown_ms * 4
         exponential = cfg.key_cooldown_base_ms * (2 ** (strikes - 1))
         ceiling = (
             min(cfg.key_cooldown_max_ms, 5 * 60_000)

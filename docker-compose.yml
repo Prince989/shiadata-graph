@@ -5,6 +5,8 @@ services:
       POSTGRES_USER: shiadata
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shiadata}
       POSTGRES_DB: shiadata
+    ports:
+      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -33,6 +35,29 @@ services:
       - run-phase1
       - --book
       - hadith
+      - --provider
+      - gemini
+    restart: unless-stopped
+
+  vasael-o-shia:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://shiadata:${POSTGRES_PASSWORD:-shiadata}@postgres:5432/shiadata
+      TZ: Asia/Tehran
+    volumes:
+      - ./data/raw_epubs:/app/data/raw_epubs:ro
+      - ./data/output/phase1:/app/data/output/phase1
+      - ./data/reports/phase1:/app/data/reports/phase1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - python
+      - main.py
+      - run-phase1
+      - --book
+      - vasael-o-shia
       - --provider
       - gemini
     restart: unless-stopped

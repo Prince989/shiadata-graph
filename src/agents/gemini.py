@@ -157,11 +157,15 @@ def classify_provider_error(exc: BaseException) -> tuple[FailureKind | None, int
         "name or service not known",
         "nodename nor servname",
         "failed to resolve",
+        "no address associated with hostname",
         "connecterror",
         "connect error",
         "connection reset",
         "connection refused",
         "connection aborted",
+        "server disconnected",
+        "disconnected without sending",
+        "remoteprotocolerror",
         "network is unreachable",
         "temporarily unavailable",
         "errno 11001",
@@ -627,7 +631,11 @@ class GeminiAgent:
         previous = os.environ.get("GOOGLE_API_KEY")
         os.environ["GOOGLE_API_KEY"] = key.secret
         try:
-            client = genai.Client(api_key=key.secret)
+            timeout_ms = int(float(self.settings.gemini_timeout_s) * 1000)
+            client = genai.Client(
+                api_key=key.secret,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
             config_kwargs: dict[str, Any] = {}
             if system:
                 config_kwargs["system_instruction"] = system

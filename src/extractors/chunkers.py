@@ -50,9 +50,14 @@ _MAX_HEADING_CHARS = 120
 
 _MIN_HADITH_CHARS = 20
 
-# Folklib editor notes: ASCII [1] at line start. Do not touch Wasa'il "[ ١٥٤٩٥ ]".
+# Folklib editor notes: [1] / [١] at line start. Python `\d` matches Arabic
+# digits, and Wasa'il vol. 1 prints the narration id the same way with no
+# space: `[٥١٥] ٦ ـ`. That is a hadith start, not a note — swallowing it
+# deleted the narration and left the previous hadith open for hundreds of pages.
 _FOOTNOTE_LINE = re.compile(r"^[ \t]*\[(\d{1,3})\]")
-_INLINE_FOOTNOTE_REF = re.compile(r"\[\d{1,3}\]")
+_INLINE_FOOTNOTE_REF = re.compile(
+    rf"\[(\d{{1,3}})\](?!\s*{_DIGIT}+\s*{_DASH})"
+)
 _HARKAT = re.compile(r"[\u064B-\u0652]")
 _NOTE_CONTINUATION = re.compile(
     r"^(أي|اى|في بعض|مضمون|و السبب|والسبب|أي خروجه|و في بعض)",
@@ -68,12 +73,20 @@ def _harakat_count(text: str) -> int:
     return len(_HARKAT.findall(text or ""))
 
 
+def _footnote_opener(line: str):
+    """Footnote `[1]` / `[١]` at line start, never a Wasa'il hadith header."""
+    stripped = (line or "").strip()
+    if not stripped or HADITH_START_RE.match(stripped):
+        return None
+    return _FOOTNOTE_LINE.match(line) or _FOOTNOTE_LINE.match(stripped)
+
+
 def _looks_like_matn_resume(stripped: str) -> bool:
     if not stripped:
         return False
     if HADITH_START_RE.match(stripped):
         return True
-    if _FOOTNOTE_LINE.match(stripped) or _NOTE_CONTINUATION.match(stripped):
+    if _footnote_opener(stripped) or _NOTE_CONTINUATION.match(stripped):
         return False
     if _EDITOR_ASIDE.search(stripped):
         return False
@@ -121,7 +134,7 @@ def iter_line_roles(text: str) -> Iterator[tuple[str, str, str | None]]:
     quote_depth = 0
     for line in (text or "").splitlines():
         stripped = line.strip()
-        opener = _FOOTNOTE_LINE.match(line) or _FOOTNOTE_LINE.match(stripped)
+        opener = _footnote_opener(line)
         if opener:
             in_note = True
             note_number = opener.group(1)
@@ -322,7 +335,7 @@ def _is_footnote_page(text: str) -> bool:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return True
-    footnoteish = sum(1 for ln in lines if re.match(r"^\[\d+\]", ln))
+    footnoteish = sum(1 for ln in lines if _footnote_opener(ln))
     return footnoteish >= max(1, len(lines) // 2)
 
 

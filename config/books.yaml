@@ -10,6 +10,18 @@ vasael-o-shia:
   globs:
     - hadith/vasael-o-shia-*.txt
 
+al-khesal:
+  pipeline: hadith
+  description: Al-Khisal (al-Khesal) of Shaykh al-Saduq
+  globs:
+    - hadith/al-khesal-*.txt
+
+yahzar-al-faqih:
+  pipeline: hadith
+  description: Man La Yahduruhu al-Faqih of Shaykh al-Saduq
+  globs:
+    - hadith/yahzar-al-faqih-*.txt
+
 sahifa:
   pipeline: hadith
   description: Al-Sahifa al-Sajjadiyya (add files under hadith/ or sahifa/)
