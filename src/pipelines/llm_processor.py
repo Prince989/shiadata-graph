@@ -71,23 +71,49 @@ def phase1_filename(source_path: str, locator: str, cid: str, marker: str = "") 
     return f"{stem}__{cid[:16]}.json"
 
 
-def hadith_system_extra(text: str) -> str:
-    tokens = [token for token, _ in split_hadith_page(text)]
+def hadith_system_extra(
+    text: str,
+    *,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
+) -> str:
+    tokens = [
+        token
+        for token, _ in split_hadith_page(text, split_commentary=split_commentary)
+    ]
     if not tokens:
-        return (
+        base = (
             "No numbered start was detected; this page is likely a continuation. "
             "Return hadiths with one continuation item (or more if the page still "
             "contains distinct narrations)."
         )
-    listed = ", ".join(tokens)
-    return (
-        f"Detected numbered starts on this page: {listed}. "
-        f"The hadiths array MUST include each of these {len(tokens)} numbered "
-        "narrations (plus a leading continuation item if the page starts mid-hadith). "
-        "Each numbered item is a SEPARATE claim. semantic_nodes for item N may use "
-        "only the matn of item N. Do not copy nodes from a neighbour or from a "
-        "kitab/bab heading."
-    )
+    else:
+        listed = ", ".join(tokens)
+        base = (
+            f"Detected numbered starts on this page: {listed}. "
+            f"The hadiths array MUST include each of these {len(tokens)} numbered "
+            "narrations (plus a leading continuation item if the page starts mid-hadith). "
+            "Each numbered item is a SEPARATE claim. semantic_nodes for item N may use "
+            "only the matn of item N. Do not copy nodes from a neighbour or from a "
+            "kitab/bab heading."
+        )
+    if split_commentary:
+        base += (
+            " Ignore Allama al-Majlisi's commentary blocks (e.g. بيان:, أقول:, توضيح:) "
+            "that follow a narration; extract only the narration itself."
+        )
+    if extract_source_book:
+        base += (
+            " For intermediary compilations (Bihar al-Anwar), populate optional "
+            "`source_book` (canonical Arabic book title) whenever a non-siglum primary "
+            "source book is named ANYWHERE—including opening headers with author "
+            "qualifiers (e.g. فضائل شهر رمضان للصدوق), inline prose citations "
+            "(e.g. روى في مقاتل الطالبيين), or ditto markers like منه : / ومنه : "
+            "when the preceding narration's source is visible on the page. Leave "
+            "`source_book` empty only when a standard siglum is already printed at "
+            "the start or when no book can be identified."
+        )
+    return base
 
 
 def schema_for(pipeline: str) -> type[BaseModel]:
@@ -113,9 +139,19 @@ UNIFY_BODY_BUDGET = 20_000
 
 
 
-def extract_hadith_page(agent: GeminiAgent, unit: ParsedUnit) -> dict:
+def extract_hadith_page(
+    agent: GeminiAgent,
+    unit: ParsedUnit,
+    *,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
+) -> dict:
     text = strip_folklib_footnotes(unit.text)
-    extra = hadith_system_extra(text)
+    extra = hadith_system_extra(
+        text,
+        split_commentary=split_commentary,
+        extract_source_book=extract_source_book,
+    )
     result = agent.complete_structured(
         f"Locator: {unit.locator}\n\nText:\n{text}",
         HadithPageExtraction,
@@ -376,7 +412,9 @@ def needs_enrichment(payload: dict) -> bool:
     return False
 
 
-def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
+def unify_assembled_hadith(
+    agent: GeminiAgent, payload: dict, *, extract_source_book: bool = False
+) -> dict:
     """Fill/repair FA/EN/mentions/ravis; always refresh ravis on multi-page.
 
     Truncated page translations (`...` / ادامه) and multi-page stubs are
@@ -439,7 +477,14 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
     # Topics present (or MentionsFill already ran): soft unify for FA/EN/ravis.
     # Do not pass is_exhaustive here — exhaustiveness is MentionsFill's job.
     schema = HadithUnify
-    system = unify_prompt(require_topics=False, is_exhaustive=False)
+    need_source_book = extract_source_book and not str(
+        payload.get("source_book") or ""
+    ).strip()
+    system = unify_prompt(
+        require_topics=False,
+        is_exhaustive=False,
+        extract_source_book=need_source_book,
+    )
     try:
         result = agent.complete_structured(
             f"Isnad / opening:\n{head}\n\nMatn:\n{body}",
@@ -490,6 +535,12 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
         or translation_incomplete(str(payload.get("hadith_en") or ""))
     ):
         out["hadith_en"] = result.hadith_en
+    if not str(out.get("source_book") or "").strip():
+        llm_src = re.sub(r"\s+", " ", str(getattr(result, "source_book", "") or "").strip())
+        if llm_src:
+            out["source_book"] = llm_src
+            if not out.get("source_books"):
+                out["source_books"] = [llm_src]
     out = remap_hadith_payload(out)
     if need_topics and not (out.get("mentions") or []):
         raise StructuredOutputError(

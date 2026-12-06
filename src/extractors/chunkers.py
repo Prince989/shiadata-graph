@@ -46,7 +46,11 @@ _EDITORIAL_PAGE = re.compile(
     r"العلّامة الطباطبائي"
 )
 _MAX_HEADING_JOIN = 2
+_MAX_NUMBERED_BAB_JOIN = 10
 _MAX_HEADING_CHARS = 120
+_NUMBERED_BAB_HEAD = re.compile(
+    r"^[٠-٩0-9]{1,4}\s*[ـ\-–—]\s*(?:بَابُ|بَابٌ|باب)(?:\s|$)"
+)
 
 _MIN_HADITH_CHARS = 20
 
@@ -171,11 +175,24 @@ def strip_folklib_footnotes(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", joined).strip()
 
 
+_KITAB_START_LINE = re.compile(
+    rf"^{_NUMBER_PREFIX}(?:كِتَابُ|كتاب)(?:\s|$)"
+)
+_KITAB_INLINE_PROSE = re.compile(
+    r"[()«»:]"
+    r"|(?:^|\s)(?:نقلا|قال|روى|روي|عنه|بإسناده|باسناده|وهي|وهو|ويتلوه|"
+    r"بحمد\s+الله|الحمد\s+لله|صلى\s+الله|صلّى\s+الله|باب)(?:\s|$)"
+)
+
+
 def _heading_candidate(stripped: str) -> bool:
     if not stripped or len(stripped) > _MAX_HEADING_CHARS:
         return False
     if not _HEADING_LINE.match(stripped):
         return False
+    if _KITAB_START_LINE.match(stripped):
+        if _KITAB_INLINE_PROSE.search(stripped):
+            return False
     if re.search(r"[،.؛!؟]", stripped):
         return False
     return True
@@ -185,11 +202,131 @@ def _colophon_line(stripped: str) -> bool:
     return bool(stripped and _COLOPHON_LINE.match(stripped))
 
 
-def _start_token(stripped: str) -> str | None:
+# Istibsar prints the narration as `١ ـ أخبرني`. The same digits open a Wasa'il
+# chapter (`١ ـ باب …`) or a cross-reference (`١ ـ الكافي ٢ : ٤٦٤`,
+# `[٥٤] ٥٥ ـ التهذيب ج ١`). Those are not narrations.
+_EASTERN_HADITH_START = re.compile(
+    rf"^(?P<eastern>[٠-٩]{{1,4}}\s*{_DASH})(?P<rest>.*)$"
+)
+# Tahdhib al-Ahkam prints `(١) ١ ـ ما أخبرني`. The parentheses are the
+# local count; the following number is the narration.
+_TAHDHIB_HADITH_START = re.compile(
+    rf"^(?P<tahdhib>\(\s*{_DIGIT}+\s*\)\s*{_DIGIT}+\s*{_DASH})"
+)
+_CITATION_TAIL = re.compile(
+    r"^(?:في\s+)?(?:التهذيب|الكافي|الفقيه|الاستبصار|الوسائل|أخرجه)\b"
+)
+_BOOK_PAGE_REF_RE = re.compile(
+    rf"^(?:[^:\n]{{2,55}}:\s*{_DIGIT}+(?:\s*[|،,\-ـ]\s*{_DIGIT}+)*\.?\s*|[^:\n]{{2,40}}:\s*)$"
+)
+# Majlisi commentary blocks in Bihar al-Anwar (and chapter Quranic preambles /
+# parenthesized/starred bab headings). Only active when `split_commentary=True`
+# so Wasa'il al-Shia / al-Kafi behavior remains 100% unchanged.
+_COMMENTARY_LINE = re.compile(
+    r"^(?:بيان|أقول|اقول|توضيح|إيضاح|ايضاح|تذنيب|تبيين)"
+    r"(?:\s+(?:و\s*)?(?:توضيح|بيان))?"
+    r"\s*(?:[:：]|(?=\s+(?:قوله|اعلم|المراد|أن|ان)\b))"
+)
+_BIHAR_STRUCT_LINE = re.compile(
+    r"^(?:"
+    r"\*\s*[\(«]"
+    r"|[\(«]\s*(?:باب|أبواب|ابواب)\b"
+    r"|(?:الايات|الآيات|تفسير)\s*[:：]"
+    r"|باب\s+[٠-٩0-9]+"
+    r")"
+)
+
+
+def _commentary_or_bihar_struct(stripped: str) -> bool:
+    return bool(
+        stripped
+        and (_COMMENTARY_LINE.match(stripped) or _BIHAR_STRUCT_LINE.match(stripped))
+    )
+
+
+def _citation_core(stripped: str) -> str:
+    """Drop the repeated `[٤٠٦] ٤٠٧ ـ` prefixes and leave the words after them."""
+    core = re.sub(rf"\[\s*{_DIGIT}+\s*\]", " ", stripped or "")
+    core = re.sub(rf"(?:{_DIGIT}+\s*{_DASH}\s*)+", " ", core)
+    core = re.sub(r"\s+", " ", core).strip()
+    return re.sub(rf"^(?:{_DIGIT}+\s+)+", "", core).strip()
+
+
+def _is_citation_tail(rest: str) -> bool:
+    core = _citation_core(rest)
+    return bool(_CITATION_TAIL.match(core) or re.match(r"^ج\s+" + _DIGIT, core))
+
+
+def _is_eastern_citation_tail(rest: str) -> bool:
+    """Unbracketed `٨ ـ المقنع : ٩٠.` / `١ ـ قرب الإسناد : ١٢٨.` page-ref notes."""
+    core = _citation_core(rest)
+    return bool(_is_citation_tail(rest) or _BOOK_PAGE_REF_RE.match(core))
+
+
+def _is_bihar_citation_tail(rest: str) -> bool:
+    """In Bihar, `١٦ ـ الكافي ، عن ...` is a full narration, not a cross-ref."""
+    core = _citation_core(rest)
+    return bool(re.match(r"^ج\s+" + _DIGIT, core))
+
+
+def _citation_line(stripped: str, *, split_commentary: bool = False) -> bool:
+    """A numbered Tahdhib/Kafi cross-reference, not a narration."""
+    if not stripped:
+        return False
+    if HADITH_START_RE.match(stripped) or _TAHDHIB_HADITH_START.match(stripped):
+        return _is_citation_tail(stripped)
+    if _EASTERN_HADITH_START.match(stripped):
+        if split_commentary:
+            return _is_bihar_citation_tail(stripped)
+        return _is_eastern_citation_tail(stripped)
+    return False
+
+
+def _header_without_words(stripped: str) -> bool:
+    """`[٥٢٦] ٥٢٧ ـ ٥٢٨ ـ ٥٢٩` with the book title wrapped onto the next line."""
+    if not (
+        HADITH_START_RE.match(stripped)
+        or _EASTERN_HADITH_START.match(stripped)
+        or _TAHDHIB_HADITH_START.match(stripped)
+    ):
+        return False
+    core = _citation_core(stripped)
+    return core == "" or bool(re.fullmatch(rf"{_DIGIT}+", core))
+
+
+def _citation_continuation(stripped: str) -> bool:
+    text = (stripped or "").lstrip("ـ-–—* ").strip()
+    if not text:
+        return False
+    return bool(
+        _is_citation_tail(text)
+        or re.match(rf"^ج\s+{_DIGIT}", text)
+        or re.match(rf"^(?:\|\s*{_DIGIT}|{_DIGIT}+\s*[،,|])", text)
+    )
+
+
+def _start_token(stripped: str, *, split_commentary: bool = False) -> str | None:
+    tahdhib = _TAHDHIB_HADITH_START.match(stripped)
+    if tahdhib:
+        if _is_citation_tail(stripped[tahdhib.end() :]):
+            return None
+        return tahdhib.group("tahdhib").strip()
     match = HADITH_START_RE.match(stripped)
-    if not match:
+    if match:
+        if match.group("wasail") and _is_citation_tail(stripped[match.end() :]):
+            return None
+        return (match.group("kafi") or match.group("wasail") or match.group(0)).strip()
+    eastern = _EASTERN_HADITH_START.match(stripped)
+    if not eastern:
         return None
-    return (match.group("kafi") or match.group("wasail") or match.group(0)).strip()
+    if _HEADING_LINE.match(stripped):
+        return None
+    tail_fn = (
+        _is_bihar_citation_tail if split_commentary else _is_eastern_citation_tail
+    )
+    if tail_fn(eastern.group("rest")):
+        return None
+    return eastern.group("eastern").strip()
 
 
 def _apply_heading_title(title: str, kitab: str, bab: str) -> tuple[str, str]:
@@ -200,15 +337,20 @@ def _apply_heading_title(title: str, kitab: str, bab: str) -> tuple[str, str]:
     return kitab, title
 
 
-def split_page_structure(
+def split_page_structure_ex(
     text: str,
     kitab: str = "",
     bab: str = "",
-) -> tuple[str, list[tuple[str, str, str, str]]]:
-    """Leading matn (continuation) plus (token, body, kitab, bab) starts.
+    *,
+    split_commentary: bool = False,
+) -> tuple[str, list[tuple[str, str, str, str]], bool]:
+    """Leading matn, (token, body, kitab, bab) starts, and ends_in_hadith flag.
 
-    Headings and colophons are not part of any body. A باب between 9 - and 1 -
-    closes 9, updates bab, and 1 inherits the new chapter.
+    When `split_commentary=True` (Bihar al-Anwar), Majlisi commentary lines
+    (`بيان:`, `أقول:`, `توضيح:`, `إيضاح:`, `تذنيب:`) and Bihar chapter markers
+    close any preceding hadith and enter `struct` mode so commentary never leaks
+    into `matn` or `leading`, and `ends_in_hadith` is False when the page ends
+    inside commentary or a heading.
     """
     lines = (text or "").splitlines()
     leading_lines: list[str] = []
@@ -218,7 +360,15 @@ def split_page_structure(
     body_lines: list[str] = []
     heading_join = 0
     heading_title = ""
+    heading_numbered_bab = False
     cur_kitab, cur_bab = kitab, bab
+    if split_commentary:
+        from src.extractors.classification import _is_bihar_toc_page, bihar_heading_at
+
+        toc_page = _is_bihar_toc_page(text)
+    else:
+        bihar_heading_at = None
+        toc_page = False
 
     def flush_hadith() -> None:
         nonlocal token, body_lines
@@ -231,19 +381,43 @@ def split_page_structure(
         body_lines = []
 
     def commit_heading() -> None:
-        nonlocal heading_join, heading_title, cur_kitab, cur_bab
+        nonlocal heading_join, heading_title, heading_numbered_bab, cur_kitab, cur_bab
         if heading_title:
             cur_kitab, cur_bab = _apply_heading_title(
                 re.sub(r"\s+", " ", heading_title).strip(), cur_kitab, cur_bab
             )
         heading_join = 0
         heading_title = ""
+        heading_numbered_bab = False
 
     i = 0
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
-        start = _start_token(stripped) if stripped else None
+        start = (
+            _start_token(stripped, split_commentary=split_commentary)
+            if stripped
+            else None
+        )
+        if stripped and _citation_line(stripped, split_commentary=split_commentary):
+            i += 1
+            if not split_commentary:
+                while i < len(lines) and (
+                    not lines[i].strip() or _citation_continuation(lines[i].strip())
+                ):
+                    i += 1
+            continue
+        if stripped and _header_without_words(stripped):
+            nxt = i + 1
+            while nxt < len(lines) and not lines[nxt].strip():
+                nxt += 1
+            if nxt < len(lines) and _citation_continuation(lines[nxt].strip()):
+                i = nxt + 1
+                while i < len(lines) and (
+                    not lines[i].strip() or _citation_continuation(lines[i].strip())
+                ):
+                    i += 1
+                continue
         if start:
             commit_heading()
             if mode == "hadith":
@@ -253,24 +427,75 @@ def split_page_structure(
             body_lines = [line]
             i += 1
             continue
+        if split_commentary and stripped and re.fullmatch(rf"{_DIGIT}{{1,3}}", stripped):
+            nxt = i + 1
+            while nxt < len(lines) and not lines[nxt].strip():
+                nxt += 1
+            if nxt < len(lines) and (
+                _commentary_or_bihar_struct(lines[nxt].strip())
+                or _heading_candidate(lines[nxt].strip())
+                or (
+                    not toc_page
+                    and bihar_heading_at is not None
+                    and bihar_heading_at(lines, nxt) is not None
+                )
+            ):
+                if mode == "hadith":
+                    flush_hadith()
+                mode = "struct"
+                commit_heading()
+                i += 1
+                continue
+        if split_commentary and stripped and not toc_page and bihar_heading_at is not None:
+            parsed_bihar = bihar_heading_at(lines, i)
+            if parsed_bihar is not None:
+                commit_heading()
+                if mode == "hadith":
+                    flush_hadith()
+                mode = "struct"
+                level, title, i = parsed_bihar
+                if level == "kitab":
+                    cur_kitab, cur_bab = title, ""
+                else:
+                    cur_bab = title
+                continue
+        if split_commentary and stripped and _commentary_or_bihar_struct(stripped):
+            if mode == "hadith":
+                flush_hadith()
+            mode = "struct"
+            commit_heading()
+            i += 1
+            continue
         if stripped and (_colophon_line(stripped) or _heading_candidate(stripped)):
             if mode == "hadith":
                 flush_hadith()
             mode = "struct"
             if _heading_candidate(stripped):
                 heading_title = stripped
-                heading_join = _MAX_HEADING_JOIN
+                heading_numbered_bab = bool(_NUMBERED_BAB_HEAD.match(stripped))
+                heading_join = (
+                    _MAX_NUMBERED_BAB_JOIN if heading_numbered_bab else _MAX_HEADING_JOIN
+                )
             else:
                 commit_heading()
             i += 1
             continue
         if heading_join > 0 and stripped:
-            if _colophon_line(stripped) or _heading_candidate(stripped):
+            if (
+                _colophon_line(stripped)
+                or _heading_candidate(stripped)
+                or _footnote_opener(stripped)
+                or re.match(r"^(?:أقول|اقول|بيان|توضيح)\s*:", stripped)
+                or (heading_numbered_bab and re.search(r"[؛!؟]", stripped))
+                or (not heading_numbered_bab and re.search(r"[،.؛!؟:]", stripped))
+            ):
                 commit_heading()
                 continue
             heading_title = f"{heading_title} {stripped}"
             heading_join -= 1
-            if heading_join == 0:
+            if heading_join == 0 or (
+                heading_numbered_bab and re.search(r"[.:]\s*$", stripped)
+            ):
                 commit_heading()
             i += 1
             continue
@@ -283,26 +508,49 @@ def split_page_structure(
             body_lines.append(line)
         i += 1
     commit_heading()
+    leading = "\n".join(leading_lines).strip()
+    ends_in_hadith = mode == "hadith" or (mode == "leading" and bool(leading))
     if mode == "hadith":
         flush_hadith()
-    leading = "\n".join(leading_lines).strip()
+    return leading, starts, ends_in_hadith
+
+
+def split_page_structure(
+    text: str,
+    kitab: str = "",
+    bab: str = "",
+    *,
+    split_commentary: bool = False,
+) -> tuple[str, list[tuple[str, str, str, str]]]:
+    """Leading matn (continuation) plus (token, body, kitab, bab) starts.
+
+    Headings and colophons are not part of any body. A باب between 9 - and 1 -
+    closes 9, updates bab, and 1 inherits the new chapter.
+    """
+    leading, starts, _ = split_page_structure_ex(
+        text, kitab, bab, split_commentary=split_commentary
+    )
     return leading, starts
 
 
-def page_prefix_and_starts(text: str) -> tuple[str, list[tuple[str, str]]]:
+def page_prefix_and_starts(
+    text: str, *, split_commentary: bool = False
+) -> tuple[str, list[tuple[str, str]]]:
     """Split a page into leading text (before the first numbered start) and starts.
 
     Unlike split_hadith_page, the prefix is kept: on a continuation page it is the
     rest of the previous hadith, not a bab title to drop. Headings/colophons are
     stripped from both the prefix and each body.
     """
-    leading, starts = split_page_structure(text)
+    leading, starts = split_page_structure(text, split_commentary=split_commentary)
     return leading, [(token, body) for token, body, _k, _b in starts]
 
 
-def split_hadith_page(text: str) -> list[tuple[str, str]]:
+def split_hadith_page(
+    text: str, *, split_commentary: bool = False
+) -> list[tuple[str, str]]:
     """Return (start_token, body) for each numbered hadith; drop prefix and short bodies."""
-    _, starts = page_prefix_and_starts(text)
+    _, starts = page_prefix_and_starts(text, split_commentary=split_commentary)
     return [(token, body) for token, body in starts if len(body) >= _MIN_HADITH_CHARS]
 
 
@@ -319,15 +567,19 @@ def is_editorial_page(text: str) -> bool:
     return bool(_EDITORIAL_PAGE.search(leading or stripped[:500]))
 
 
-def next_page_continues(next_text: str | None) -> bool:
+def next_page_continues(
+    next_text: str | None, *, split_commentary: bool = False
+) -> bool:
     """True if the following page still belongs to the hadith that ended the previous page."""
     if not next_text or not next_text.strip():
         return False
-    leading, starts = page_prefix_and_starts(next_text)
+    leading, starts = page_prefix_and_starts(
+        next_text, split_commentary=split_commentary
+    )
     if leading and _EDITORIAL_PAGE.search(leading):
         return False
     if not starts:
-        return not _EDITORIAL_PAGE.search(next_text)
+        return bool(leading) if split_commentary else not _EDITORIAL_PAGE.search(next_text)
     return bool(leading)
 
 
@@ -339,7 +591,9 @@ def _is_footnote_page(text: str) -> bool:
     return footnoteish >= max(1, len(lines) // 2)
 
 
-def hadith_units(units: list[ParsedUnit]) -> list[ParsedUnit]:
+def hadith_units(
+    units: list[ParsedUnit], *, split_commentary: bool = False
+) -> list[ParsedUnit]:
     """One Gemini unit per printed page. Intro pages before the first numbered
     hadith are skipped; continuation pages after that stay their own units.
     """
@@ -351,7 +605,7 @@ def hadith_units(units: list[ParsedUnit]) -> list[ParsedUnit]:
     # Sections are resolved over the unfiltered volume, in reading order: a
     # heading can sit on a page this function is about to drop, and the bab it
     # opens still governs every page after it.
-    units = attach_sections(units)
+    units = attach_sections(units, bihar=split_commentary)
 
     refined: list[ParsedUnit] = []
     started = False
@@ -366,7 +620,7 @@ def hadith_units(units: list[ParsedUnit]) -> list[ParsedUnit]:
         refs = page_quran_refs(raw)
         if started and is_editorial_page(text):
             continue
-        pieces = split_hadith_page(text)
+        pieces = split_hadith_page(text, split_commentary=split_commentary)
         if pieces:
             started = True
             refined.append(

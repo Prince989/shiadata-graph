@@ -125,6 +125,8 @@ class HadithExtraction(BaseModel):
     semantic_nodes: list[SemanticNode] = Field(default_factory=list)
     proposed_nodes: list[str] = Field(default_factory=list)
     ravis: list[str] = Field(default_factory=list)
+    source_book: str = ""
+    source_books: list[str] = Field(default_factory=list)
     is_encyclopedic: bool = Field(default=False, description="true ONLY if the matn explicitly enumerates a massive list (>5-15 items, attributes, or classes). Otherwise false.")
     # Mentions are required in the prompt and enforced at unify when the page
     # pass leaves them empty (HadithUnifyRequireTopics). A hard gate here used
@@ -158,6 +160,7 @@ class HadithPageItem(BaseModel):
     quotes: list[QuotedSpan] = Field(default_factory=list)
     hadith_fa: str = ""
     hadith_en: str = ""
+    source_book: str = ""
     is_encyclopedic: bool = Field(
         default=False,
         description=(
@@ -200,6 +203,7 @@ class HadithUnify(BaseModel):
     semantic_nodes: list[SemanticNode] = Field(default_factory=list)
     proposed_nodes: list[str] = Field(default_factory=list)
     ravis: list[str] = Field(default_factory=list)
+    source_book: str = ""
 
     @field_validator("mentions")
     @classmethod

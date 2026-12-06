@@ -15,8 +15,8 @@ every book. Nothing here constrains vocabulary, and nothing here needs to.
 from __future__ import annotations
 
 EXHAUSTIVE_EXTRACTION_INSTRUCTION = """\
-CRITICAL: This text contains a massive encyclopedic enumeration. You MUST extract EVERY SINGLE distinct item, attribute, or category listed in the text as a separate mention. Ignore any normal length limits; your output may contain 50 to 150 mentions. Do NOT group them under a single umbrella term. Extract each one meticulously.
-evidence MUST be a verbatim span from the speech after قال — never from the isnad / narrator chain (no بن فلان, no عدة من أصحابنا).
+CRITICAL: This text contains a massive encyclopedic enumeration or long multi-topic narrative. Extract EVERY distinct meaningful item, attribute, concept, or category listed in the text as a separate mention (without turning trivial list items like individual alphabet letters into noisy standalone nodes). Ignore narrow length limits; for true inventories your output may contain 50 to 150 mentions, and for long doctrinal/narrative `is_encyclopedic` reports extract a comprehensive set (typically 8-18+ meaningful mentions). Do NOT group them under a single umbrella term, and do NOT skip active matn characters (`type: "person"`), pronominal/implicit concepts, or the closing verdict/outcome.
+evidence MUST be a verbatim span from the substantive matn (whether introduced by قال or opening directly after ومن كلامه / وفي خبر آخر / عنه without an opening قال :) — never from the pure isnad / narrator chain (no بن فلان, no عدة من أصحابنا).
 """
 
 HADITH_PROMPT = """\
@@ -29,7 +29,7 @@ Ignore editor footnotes and bracketed editor asides.
 Do NOT copy the Arabic matn back. It is already known from the page; repeating
 it wastes the whole response. Return only:
   1. marker      the printed number, e.g. "3 -"
-  2. mentions    REQUIRED for every numbered hadith -- prefer 3-8, never []
+  2. mentions    REQUIRED for every numbered hadith -- full concept coverage (typically 4-10, or 8-18 on long/encyclopedic narrations), never []
   3. ravis       isnad order
   4. quotes      Qur'anic spans only (kind "quran"), no sura/verse numbers
   5. hadith_fa   fluent Persian of the FULL matn on this page (no `...`, no summary)
@@ -63,10 +63,29 @@ attribute) that carries the claim, that qualifier is the high-salience
 mention; the bare type-noun is secondary.
 
 Other rules (short):
-- person/place/group/event/work must appear in the matn; evidence is their words
+- person/place/group/event/work must appear in the matn; evidence is their words (anchored in the substantive matn, not the `عن ...` isnad chain — when a narration opens directly into matn after `ومن كلامه` / `وفي خبر آخر` / `عنه` without an opening `قال :`, extract mentions and evidence from that opening matn as well as after any later `ثم قال :`)
 - concepts may be inferred from what THIS matn asserts (not the chapter title)
-- NARRATORS ARE NOT MENTIONS: isnad + the Imam/Prophet being quoted go in ravis
-  معاوية in "فالذي كان في معاوية" IS a mention; أبو عبد الله answering is not
+- NARRATORS ARE NOT MENTIONS (Matn Characters vs. Isnad Ravis): Only exclude pure
+  transmitters who appear solely in the `عن ... عن ...` isnad chain. People who
+  actively appear, speak, or are addressed *inside the matn/narrative* (e.g.,
+  رسول الله, أمير المؤمنين علي, companions, opponents, or معاوية in "فالذي كان في معاوية")
+  MUST be extracted into `mentions` (`type: "person"`), especially when they are NOT
+  in `ravis`. Only omit an Imam/speaker when they act purely as the external frame
+  answerer (e.g., `قال أبو عبد الله`) without participating as a narrative actor.
+- FULL COVERAGE & CLOSING PUNCHLINE (No Early Stopping): Do NOT stop at 3-4
+  high-level summary tags. Cover every distinct theological, jurisprudential, ethical,
+  or historical concept in the narration—especially the Imam's final verdict,
+  conclusion, or outcome (e.g., `فأسلم اليهودي` -> إسلام اليهودي,
+  `لا ، هو عند أهله` -> الفتوى / حفظ العلم عند أهل البيت). For long or
+  `is_encyclopedic` narrations, extract a comprehensive set of distinct concepts
+  (typically 8-18 meaningful mentions, without turning trivial list items like
+  individual alphabet letters into noisy nodes).
+- IMPLICIT / PRONOMINAL CONCEPTS: If a key concept is expressed through a pronoun or
+  allusion (e.g., `هو عند أهله` referring to the preservation of prophetic knowledge
+  with the Ahl al-Bayt/Imams), do NOT skip it out of over-caution—extract the clear
+  Arabic concept and anchor `evidence` verbatim to the exact Arabic phrase in the matn.
+- NO REDUNDANT PADDING: Avoid near-duplicate mentions that waste coverage (e.g.,
+  emitting both `القياس` and `تحريم القياس`—pick the single precise one).
 - INDEX WHAT IS ASSERTED, NOT WHAT IS DENIED
 - Qur'an goes in quotes as the quoted words only -- never a verse number, never a mention
 - ENUMERATIONS (Never collapse into umbrella alone): When the text divides people, states, or acts into categories (e.g., "X is of three types: A, B, and C"), you MUST extract each distinct category/sub-type individually as primary mentions. Do NOT return only the umbrella term (X).
@@ -111,14 +130,37 @@ If earlier page fragments left a stub translation, replace it with a complete on
 
 Mentions = what the matn is ABOUT: {text, type, salience, evidence}.
 type is concept|person|place|group|event|work. Prefer plain forms (العقل not عقل المرء)
-but KEEP real compounds (خلق العقل). Narrators and the speaker go in ravis only.
-Put Qur'anic quotations in quotes as the words only (no verse numbers).
+but KEEP real compounds (خلق العقل). Put Qur'anic quotations in quotes as the words
+only (no verse numbers).
+
+Strict mention-extraction rules for `unify`:
+1. Matn Characters vs. Isnad Ravis: Only exclude pure transmitters who appear solely
+   in the `عن ... عن ...` isnad chain. People who actively appear, speak, or are
+   addressed *inside the matn/narrative* (e.g., رسول الله, أمير المؤمنين علي,
+   companions, opponents) MUST be extracted into `mentions` (`type: "person"`),
+   especially when they are NOT in `ravis`.
+2. Full Coverage & Closing Punchline (No Early Stopping): Re-extract `mentions`
+   thoroughly from the *complete assembled matn* rather than collapsing to a short
+   3-4 tag summary list. Cover every distinct theological, jurisprudential, ethical,
+   or historical concept—especially the Imam's final verdict, conclusion, or outcome
+   (e.g., `فأسلم اليهودي`, `لا ، هو عند أهله`). When a narration opens directly into matn after `ومن كلامه` / `وفي خبر آخر` / `عنه` without an opening `قال :`, extract mentions and evidence from that opening matn as well as after any later `ثم قال :`. For long or `is_encyclopedic`
+   narrations, extract a comprehensive set of distinct concepts (typically 8-18
+   meaningful mentions, without turning trivial list items like individual alphabet
+   letters into noisy nodes).
+3. Implicit / Pronominal Concepts: If a key concept is expressed through a pronoun
+   or allusion (e.g., `هو عند أهله` referring to preservation of prophetic knowledge
+   with the Ahl al-Bayt/Imams), do NOT skip it out of over-caution—extract the clear
+   Arabic concept and anchor `evidence` verbatim to the exact Arabic phrase in the matn.
+4. No Redundant Padding: Avoid near-duplicate mentions that waste coverage (e.g.,
+   emitting both `القياس` and `تحريم القياس`—pick the precise one).
 """
 
 UNIFY_REQUIRE_TOPICS = """\
-CRITICAL: mentions are missing. Your FIRST job is mentions (at least 2), then
-translations and ravis. An empty mentions array is invalid JSON for this call.
-Do not use semantic_nodes. Example shape:
+CRITICAL: mentions are missing. Your FIRST job is thorough `mentions` across the
+complete assembled matn (including active matn characters, core doctrinal concepts,
+pronominal/implicit concepts, and the closing verdict/outcome; at least 2, and
+typically 4-10 or 8-18 on long narrations), then translations and ravis. An empty
+mentions array is invalid JSON for this call. Do not use semantic_nodes. Example shape:
   "mentions": [
     {"text": "العقل", "type": "concept", "salience": 0.9, "evidence": "لما خلق الله العقل"},
     {"text": "خلق العقل", "type": "concept", "salience": 0.8, "evidence": "لما خلق الله العقل استنطقه"}
@@ -126,9 +168,11 @@ Do not use semantic_nodes. Example shape:
 """
 
 UNIFY_TOPICS_OPTIONAL = """\
-Mentions are already present. You may add better ones; empty mentions is OK when
-you are only filling translations or ravis. Still return complete hadith_fa and
-hadith_en for the full Arabic — replace any truncated stubs.
+Fragment mentions may already exist, but in `unify` you MUST re-extract `mentions`
+thoroughly from the COMPLETE assembled matn (do NOT collapse to a short summary list
+or skip active matn characters, middle doctrinal points, pronominal concepts, or the
+closing verdict/outcome). Still return complete hadith_fa and hadith_en for the full
+Arabic — replace any truncated stubs.
 """
 
 MENTIONS_FILL_PROMPT = """\
@@ -140,30 +184,55 @@ salience: 0.0-1.0
 evidence: short verbatim span from the matn
 
 KEEP compounds that are the subject (خلق العقل). STRIP grammar possessors
-(عقل المرء → العقل). Do NOT emit bare خلق. Do NOT put narrators or the Imam
-speaker in mentions -- only subjects discussed in the matn.
+(عقل المرء → العقل). Do NOT emit bare خلق.
+- Matn Characters vs. Isnad Ravis: Only exclude pure transmitters appearing solely
+  in the `عن ... عن ...` isnad chain. People who actively appear, speak, or are
+  addressed *inside the matn/narrative* (e.g., رسول الله, أمير المؤمنين علي,
+  companions, opponents) MUST be extracted into `mentions` (`type: "person"`),
+  especially when they are NOT in `ravis`.
+- Full Coverage & Closing Punchline: Do NOT stop at 3-4 high-level summary tags.
+  Cover every distinct theological, jurisprudential, ethical, or historical concept—
+  especially the opening matn after `ومن كلامه` / `وفي خبر آخر` / `عنه` (when there
+  is no opening `قال :`, do NOT wait for a later `ثم قال :`) and the Imam's final
+  verdict, conclusion, or outcome (e.g., `فأسلم اليهودي`, `لا ، هو عند أهله`).
+- Implicit / Pronominal Concepts: Do NOT skip key concepts expressed via pronouns
+  or allusions (e.g., `هو عند أهله`); extract the clear Arabic concept and anchor
+  `evidence` verbatim to the exact Arabic phrase in the matn.
+- No Redundant Padding: Avoid near-duplicate mentions (e.g., emitting both `القياس`
+  and `تحريم القياس`—pick the precise one).
 If a type-noun is qualified by a relative clause that carries the claim,
 prefer that qualifier over the bare type as the top mention.
-Prefer 3-6 mentions. Never return mentions: [].
+Cover every distinct concept thoroughly (typically 4-10, or 8-18 on long/encyclopedic narrations, without turning trivial list items like individual alphabet letters into noisy nodes). Never return mentions: [].
 """
 
 
-def unify_prompt(*, require_topics: bool = False, is_exhaustive: bool = False) -> str:
+def unify_prompt(
+    *,
+    require_topics: bool = False,
+    is_exhaustive: bool = False,
+    extract_source_book: bool = False,
+) -> str:
     extra = UNIFY_REQUIRE_TOPICS if require_topics else UNIFY_TOPICS_OPTIONAL
     if is_exhaustive:
         extra += f"\n\n{EXHAUSTIVE_EXTRACTION_INSTRUCTION}"
+    if extract_source_book:
+        extra += (
+            "\n\nIf a non-siglum primary source book is named anywhere in the narration "
+            "(opening header with author qualifier, inline prose citation, or ditto reference), "
+            "also return its canonical Arabic title in optional `source_book`."
+        )
     return f"{UNIFY_PROMPT}\n{extra}"
 
 
 def mentions_fill_prompt(is_exhaustive: bool = False) -> str:
     if is_exhaustive:
         base = MENTIONS_FILL_PROMPT.replace(
-            "Prefer 3-6 mentions. Never return mentions: [].",
-            "Prefer as many mentions as the enumeration requires "
-            "(often dozens to ~150). Never return mentions: [].",
+            "Cover every distinct concept thoroughly (typically 4-10, or 8-18 on long/encyclopedic narrations, without turning trivial list items like individual alphabet letters into noisy nodes). Never return mentions: [].",
+            "Prefer as many meaningful mentions as the enumeration or long narration requires "
+            "(often 8-18+ for doctrinal reports, or dozens to ~150 for true inventories, without turning trivial list items like individual alphabet letters into noisy nodes). Never return mentions: [].",
         ).replace(
             "evidence: short verbatim span from the matn",
-            "evidence: short verbatim span from the speech AFTER قال, never from the isnad",
+            "evidence: short verbatim span from the substantive matn (including opening matn directly after ومن كلامه / وفي خبر آخر / عنه when there is no opening قال :), never from the pure isnad",
         )
         return f"{base}\n\n{EXHAUSTIVE_EXTRACTION_INSTRUCTION}"
     return MENTIONS_FILL_PROMPT

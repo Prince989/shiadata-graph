@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import re
 
-from src.pipelines.morphology import fold, root, root_signature
+from src.pipelines.morphology import _DIACRITICS, fold, root, root_signature
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,90 @@ _MIN_EVIDENCE_CHARS = 6
 # Turn it off for a first live run if the model proves unwilling to supply them.
 REQUIRE_EVIDENCE = True
 
+_SPEECH_OPEN_RE = re.compile(
+    r"(?:^|\s)("
+    r"قال|قالا|قالوا|قالت|"
+    r"فقال|فقالا|فقالوا|فقالت|"
+    r"وقال|وقالا|وقالوا|وقالت|"
+    r"يقول|يقولون|فيقول|ويقول|"
+    r"قيل|فقيل|وقيل|"
+    r"سيل|فسيل|وسيل"
+    r")(?=\s|$)"
+)
+_RAW_SPEECH_OPEN_RE = re.compile(
+    r"(?:^|[\s:«\"'()])([وف]?(?:قال|قالا|قالوا|قالت|يقول|يقولون|قيل|سئل))"
+    r"(?=$|[\s:.,،؛؟!\"'»()])"
+)
+_ISNAD_CONNS = frozenset(
+    {
+        "عن",
+        "وعن",
+        "عنه",
+        "وعنه",
+        "عنها",
+        "عنهم",
+        "عنهما",
+        "حدثنا",
+        "حدثني",
+        "اخبرنا",
+        "اخبرني",
+        "انبانا",
+        "انباني",
+        "سمعت",
+        "باسناده",
+        "وباسناده",
+        "بالاسناد",
+        "وبالاسناد",
+        "اسناده",
+        "روي",
+        "وروي",
+        "يرفعه",
+        "يرفعونه",
+        "رفعه",
+        "رفعوه",
+        "مرسلا",
+        "عده",
+        "اصحابنا",
+    }
+)
+_MATN_OPENERS = frozenset(
+    {
+        "ويل",
+        "لو",
+        "لا",
+        "يا",
+        "كيف",
+        "اخبرني",
+        "قلت",
+        "سالت",
+        "وخرج",
+        "اذا",
+        "رحم",
+        "يسع",
+        "خلق",
+        "مر",
+        "لقي",
+        "لما",
+        "كان",
+        "جاءه",
+        "وجدت",
+        "سيجيي",
+    }
+)
+_GENEALOGY_OR_HONORIFIC = (
+    "بن",
+    "ابن",
+    "قوله",
+    "قول",
+    "ابا",
+    "ابي",
+    "ابو",
+    "صلوات",
+    "عليه",
+    "عليهم",
+    "السلام",
+)
+
 
 def _contains(haystack: str, needle: str) -> bool:
     folded_needle = fold(needle).replace(" ", "")
@@ -41,15 +125,49 @@ def _contains(haystack: str, needle: str) -> bool:
     return folded_needle in fold(haystack).replace(" ", "")
 
 
+def _is_isnad_prefix(matn: str, prefix_words: list[str]) -> bool:
+    """True when the words before the first speech verb look like an isnad, not matn."""
+    if not prefix_words:
+        return True
+    if prefix_words[-1] == "ثم":
+        # `ثم قال` / `ثم يقول` introduces a continuation inside an already-started matn.
+        return False
+    unvoc = _DIACRITICS.sub("", matn or "")
+    raw_match = _RAW_SPEECH_OPEN_RE.search(unvoc)
+    raw_pref = unvoc[: raw_match.start()] if raw_match else ""
+    if "؟" in raw_pref or "!" in raw_pref:
+        return False
+    last_conn = max(
+        (i for i, w in enumerate(prefix_words) if w in _ISNAD_CONNS),
+        default=-1,
+    )
+    if last_conn < 0:
+        return len(prefix_words) <= 4 and not any(
+            w in _MATN_OPENERS for w in prefix_words
+        )
+    tail = prefix_words[last_conn + 1 :]
+    if any(w in _MATN_OPENERS for w in tail):
+        return False
+    if "ان" in tail:
+        after_an = tail[tail.index("ان") + 1 :]
+        if len(after_an) > 4:
+            return False
+    if len(tail) > 6 and not any(w in tail for w in _GENEALOGY_OR_HONORIFIC):
+        return False
+    return True
+
+
 def matn_body(matn: str) -> str:
-    """Speech after the first قال / يقول — not the isnad prefix."""
+    """Substantive matn body, stripping only an opening isnad prefix before قال/يقول."""
     folded = fold(matn)
-    cut = folded.find(" قال ")
-    if cut < 0:
-        cut = folded.find(" يقول ")
-    if cut < 0:
+    match = _SPEECH_OPEN_RE.search(folded)
+    if not match:
         return folded
-    return folded[cut + 1 :]
+    prefix_words = folded[: match.start()].strip().split()
+    if not _is_isnad_prefix(matn, prefix_words):
+        return folded
+    cut = match.start() + (1 if folded[match.start()] == " " else 0)
+    return folded[cut:]
 
 
 def evidence_supports_mention(text: str, evidence: str) -> bool:

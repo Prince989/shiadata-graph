@@ -102,3 +102,79 @@ def test_prefer_supporting_span_over_isnad():
         matn=_HOSTS,
     )
     assert "خير" in chosen.replace(" ", "") or "الْخَيْرُ" in chosen
+
+
+def test_opening_matn_without_opening_qala_before_thumma_qala_is_preserved():
+    matn = (
+        "٦٧ ـ ومن كلامه 7 ويل للعلماء السوء تصلى  عليهم النار. "
+        "ثم قال : اشتدت مؤونة الدنيا ومؤونة الاخرة : "
+        "أما مؤونة الدنيا فإنك لاتمد يدك إلى شئ منها إلا فاجر قدسبقك إليه ، "
+        "وأما مؤونة الآخرة فإنك لاتجد أعوانا يعينونك عليها."
+    )
+    concept_mention = {
+        "text": "علماء السوء",
+        "type": "concept",
+        "salience": 0.95,
+        "evidence": "ويل للعلماء السوء تصلى عليهم النار",
+    }
+    group_mention = {
+        "text": "علماء السوء",
+        "type": "group",
+        "salience": 0.95,
+        "evidence": "ويل للعلماء السوء تصلى عليهم النار",
+    }
+    assert evidence_usable(concept_mention, matn)
+    kept, rejected = ground_mentions([concept_mention], matn)
+    assert rejected == []
+    assert kept[0]["text"] == "علماء السوء"
+    assert kept[0]["evidence"] == "ويل للعلماء السوء تصلى عليهم النار"
+
+    kept_group, rejected_group = ground_mentions([group_mention], matn)
+    assert rejected_group == []
+    assert kept_group[0]["text"] == "علماء السوء"
+    assert kept_group[0]["evidence"] == "ويل للعلماء السوء تصلى عليهم النار"
+
+
+def test_direct_attribution_openers_preserve_pre_qala_matn():
+    cases = [
+        (
+            "٣٦ ـ وعن الباقر 7 رحم الله عبداً أحيا العلم ، فقيل : وما إحياؤه؟ قال أن يذاكره به أهل الدين والورع.",
+            {"text": "إحياء العلم", "type": "concept", "evidence": "رحم الله عبدا أحيا العلم"},
+        ),
+        (
+            "٦١ ـ وعنه 7 : لا يسع الناس حتّى يسألوا ويتفقهوا ويعرفوا إمامهم ويسعهم أن يأخذوا بما يقول وإن كان تقيّةً.",
+            {"text": "التفقه في الدين", "type": "concept", "evidence": "يسألوا ويتفقهوا ويعرفوا إمامهم"},
+        ),
+        (
+            "٧ ـ وقال الصادق : ما كلم رسول الله العباد بكنه عقله قط ، ثم قال : إنما يكلمون على قدر عقولهم.",
+            {"text": "العقل", "type": "concept", "evidence": "ما كلم رسول الله العباد بكنه عقله قط"},
+        ),
+        (
+            "١٠ ـ مع : في أسؤلة أمير المؤمنين عن الحسن 8 يا بنيّ ما العقل؟ قال : حفظ قلبك ما استودعه.",
+            {"text": "العقل", "type": "concept", "evidence": "يا بني ما العقل"},
+        ),
+    ]
+    for matn, mention in cases:
+        assert evidence_usable(mention, matn), f"dropped evidence on: {matn}"
+        kept, rejected = ground_mentions([mention], matn)
+        assert rejected == []
+        assert kept[0]["evidence"] == mention["evidence"]
+
+
+def test_prompts_do_not_require_after_qala_only():
+    from src.pipelines.prompts import (
+        EXHAUSTIVE_EXTRACTION_INSTRUCTION,
+        HADITH_PROMPT,
+        UNIFY_PROMPT,
+        mentions_fill_prompt,
+    )
+
+    for text in (
+        EXHAUSTIVE_EXTRACTION_INSTRUCTION,
+        HADITH_PROMPT,
+        UNIFY_PROMPT,
+        mentions_fill_prompt(is_exhaustive=False),
+        mentions_fill_prompt(is_exhaustive=True),
+    ):
+        assert "after قال" not in text
+        assert "AFTER قال" not in text

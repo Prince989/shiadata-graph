@@ -111,6 +111,7 @@ def _unify_and_persist_one(
     rec: dict,
     output_dir: Path,
     force: bool = False,
+    extract_source_book: bool = False,
 ) -> bool:
     """Unify+persist one assembled hadith. True if flushed OK, False if ERROR row.
 
@@ -118,7 +119,9 @@ def _unify_and_persist_one(
     this record and any still-waiting siblings in the resume buffer.
     """
     try:
-        out = unify_assembled_hadith(agent, rec)
+        out = unify_assembled_hadith(
+            agent, rec, extract_source_book=extract_source_book
+        )
     except StructuredOutputError as exc:
         logger.error(
             "phase1 unify mentions failed %s: %s",
@@ -158,6 +161,7 @@ def _flush_open_hadith(
     buf: OpenHadith | None,
     output_dir: Path,
     force: bool = False,
+    extract_source_book: bool = False,
 ) -> tuple[int, int]:
     """Assemble and persist a trailing open buffer. Returns (flushed, errors)."""
     if buf is None:
@@ -170,6 +174,7 @@ def _flush_open_hadith(
         rec=buf.assemble(),
         output_dir=output_dir,
         force=force,
+        extract_source_book=extract_source_book,
     )
     return (1, 0) if ok else (0, 1)
 
@@ -180,9 +185,15 @@ def parse_file(path: Path):
     return parse_txt(path)
 
 
-def prepare_units(pipeline: str, units, settings: Settings):
+def prepare_units(
+    pipeline: str,
+    units,
+    settings: Settings,
+    *,
+    split_commentary: bool = False,
+):
     if pipeline == "hadith":
-        return hadith_pipe.prepare(units)
+        return hadith_pipe.prepare(units, split_commentary=split_commentary)
     if pipeline == "tafsir":
         return tafsir_pipe.prepare(units)
     if pipeline == "history":
@@ -203,17 +214,24 @@ def ingest_book(
 ) -> int:
     settings = settings or get_settings()
     spec = resolve_book(book_id, raw_dir or settings.raw_data_dir)
+    canonical_book = getattr(spec, "book_id", book_id)
+    split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
     rows = []
     remaining = limit
     for path in spec.files:
-        units = prepare_units(spec.pipeline, parse_file(path), settings)
+        units = prepare_units(
+            spec.pipeline,
+            parse_file(path),
+            settings,
+            split_commentary=split_commentary,
+        )
         for unit in units:
             if remaining is not None and remaining <= 0:
                 break
             rows.append(
                 {
-                    "id": chunk_id(book_id, unit.locator, unit.text),
-                    "book_id": book_id,
+                    "id": chunk_id(canonical_book, unit.locator, unit.text),
+                    "book_id": canonical_book,
                     "pipeline": spec.pipeline,
                     "locator": unit.locator,
                     "source_path": unit.source_path,
@@ -238,6 +256,9 @@ def run_hadith_phase1(
     volume: int | str | None = None,
 ) -> dict[str, int]:
     spec = resolve_book(book_id, raw_dir or settings.raw_data_dir)
+    book_id = getattr(spec, "book_id", book_id)
+    split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
+    extract_source_book = bool(getattr(spec, "extract_source_book", False))
     output_dir = OUTPUT_DIR / "phase1"
     job_id = state.record_job("phase1", book_id)
     flushed = 0
@@ -258,7 +279,12 @@ def run_hadith_phase1(
                 break
             source = str(path)
             last_source = source
-            all_units = prepare_units("hadith", parse_file(path), settings)
+            all_units = prepare_units(
+                "hadith",
+                parse_file(path),
+                settings,
+                split_commentary=split_commentary,
+            )
             pending: list[dict] = []
             if page_filter:
                 target_indexes = [
@@ -310,6 +336,7 @@ def run_hadith_phase1(
                         source=source,
                         rec=pending[0],
                         output_dir=output_dir,
+                        extract_source_book=extract_source_book,
                     ):
                         flushed += 1
                     else:
@@ -338,7 +365,12 @@ def run_hadith_phase1(
                     i += 1
                     continue
                 try:
-                    page_payload = extract_hadith_page(agent, unit)
+                    page_payload = extract_hadith_page(
+                        agent,
+                        unit,
+                        split_commentary=split_commentary,
+                        extract_source_book=extract_source_book,
+                    )
                 except StructuredOutputError as exc:
                     errors += 1
                     logger.error("phase1 JSON failed %s: %s", unit.locator, exc)
@@ -369,6 +401,8 @@ def run_hadith_phase1(
                     next_text,
                     unit.quran_refs,
                     (unit.kitab, unit.bab),
+                    split_commentary=split_commentary,
+                    extract_source_book=extract_source_book,
                 )
                 last_buf = buf
                 pending = list(complete)
@@ -383,6 +417,7 @@ def run_hadith_phase1(
                         rec=pending[0],
                         output_dir=output_dir,
                         force=bool(page_filter),
+                        extract_source_book=extract_source_book,
                     ):
                         flushed += 1
                     else:
@@ -419,7 +454,12 @@ def run_hadith_phase1(
                         lookahead += 1
                         continue
                     try:
-                        page_payload = extract_hadith_page(agent, unit)
+                        page_payload = extract_hadith_page(
+                            agent,
+                            unit,
+                            split_commentary=split_commentary,
+                            extract_source_book=extract_source_book,
+                        )
                     except StructuredOutputError as exc:
                         errors += 1
                         logger.error(
@@ -443,6 +483,8 @@ def run_hadith_phase1(
                         unit.quran_refs,
                         next_text=following,
                         force_close=False,
+                        split_commentary=split_commentary,
+                        extract_source_book=extract_source_book,
                     )
                     last_buf = buf
                     lookahead += 1
@@ -454,7 +496,11 @@ def run_hadith_phase1(
                     )
                     if closed is not None:
                         try:
-                            rec = unify_assembled_hadith(agent, closed)
+                            rec = unify_assembled_hadith(
+                                agent,
+                                closed,
+                                extract_source_book=extract_source_book,
+                            )
                         except StructuredOutputError as exc:
                             errors += 1
                             logger.error(
@@ -497,6 +543,7 @@ def run_hadith_phase1(
                     buf=buf,
                     output_dir=output_dir,
                     force=bool(page_filter),
+                    extract_source_book=extract_source_book,
                 )
                 flushed += n_flush
                 errors += n_err

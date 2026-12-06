@@ -311,6 +311,53 @@ def test_wasail_short_ids_are_not_swallowed_as_footnotes():
     assert "البئر" in flushed[0]["hadith"]
 
 
+def test_tahdhib_parenthesized_numbers_are_narrations():
+    """Tahdhib narrations are `(١) ١ ـ`. A chapter line `١ ـ باب` is not."""
+    page = (
+        "١ ـ باب الاحداث الموجبة للطهارة\n"
+        "\n"
+        "(١) ١ ـ ما أخبرني به الشيخ عن أحمد بن محمد عن الحسين بن سعيد قال سألت أبا عبدالله عن النوم.\n"
+        "\n"
+        "(٢) ٢ ـ وبهذا الاسناد عن الحسين بن سعيد عن حماد عن زرارة قال لا ينقض الوضوء إلا النوم.\n"
+        "\n"
+        "١٤٥٨ـ الكافي ج ١ ص ٤١\n"
+    )
+    pieces = split_hadith_page(page)
+    assert [token for token, _ in pieces] == ["(١) ١ ـ", "(٢) ٢ ـ"]
+    assert "أخبرني" in pieces[0][1]
+    assert "باب الاحداث" not in pieces[0][1]
+    assert "الكافي" not in pieces[1][1]
+
+
+def test_istibsar_eastern_numbers_split_and_citations_do_not():
+    """Istibsar narrations are `١ ـ أخبرني`. Chapter lines and Tahdhib
+    cross-references use the same digits and must stay out of the split.
+    """
+    page = (
+        "١ ـ باب مقدار الماء الذي لا ينجسه شئ\n"
+        "\n"
+        "١ ـ أخبرني الشيخ عن أحمد بن محمد عن الحسين بن سعيد قال سألت أبا عبدالله عن البئر.\n"
+        "\n"
+        "٢ ـ وبهذا الإسناد عن محمد بن أبي عمير عن معاوية بن عمار.\n"
+        "\n"
+        "[٥٤] ٥٥ ـ التهذيب ج ١ ص ٦٥\n"
+        "\n"
+        "[٤٠٦] ٤٠٧ ـ [٤٠٦] ٤٠٧ ـ أخرجه المؤلف في التهذيب ج ١ ص ٤٠.\n"
+        "\n"
+        "[٥٢٦] ٥٢٧ ـ [٥٢٦] ٥٢٧ ـ ٥٢٨ ـ ٥٢٩ ـ ٥٣٠\n"
+        "\n"
+        "ـ التهذيب ج ١ ص ٥٠.\n"
+        "\n"
+        "١ ـ الكافي ٢ : ٤٦٤\n"
+    )
+    pieces = split_hadith_page(page)
+    assert [token for token, _ in pieces] == ["١ ـ", "٢ ـ"]
+    assert "أخبرني الشيخ" in pieces[0][1]
+    assert "التهذيب" not in pieces[0][1]
+    assert "معاوية" in pieces[1][1]
+    assert "باب مقدار" not in pieces[0][1]
+
+
 def test_hadith_split_wasail_bracket_headers():
     page = """أبواب احكام العشرة
 ١ ـ باب وجوب عشرة الناس

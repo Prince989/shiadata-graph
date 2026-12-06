@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from config.paths import OUTPUT_DIR
 from config.settings import get_settings
 from src.extractors.chunkers import strip_folklib_footnotes
-from src.mcp.job_log import record_job
+from src.mcp.job_log import JOB_LOG_DIR, _safe_book, record_job
 from src.models import HadithPageItem, Mention
 from src.pipelines.catalog import resolve_book
 from src.pipelines.grounding import ground_mentions
@@ -110,24 +110,49 @@ def run_window_status(now: datetime | None = None) -> dict[str, Any] | None:
     }
 
 
-def _gemini_page(locator: str, text: str) -> dict[str, str]:
+def _gemini_page(
+    locator: str,
+    text: str,
+    *,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
+) -> dict[str, str]:
     """Same system and user strings as extract_hadith_page."""
     page = strip_folklib_footnotes(text)
     return {
-        "system": hadith_prompt(hadith_system_extra(page)),
+        "system": hadith_prompt(
+            hadith_system_extra(
+                page,
+                split_commentary=split_commentary,
+                extract_source_book=extract_source_book,
+            )
+        ),
         "user": f"Locator: {locator}\n\nText:\n{page}",
     }
 
 
-def _gemini_unify(rec: dict) -> dict[str, str]:
+def _gemini_unify(rec: dict, *, extract_source_book: bool = False) -> dict[str, str]:
     """Same system and user strings as the soft unify call."""
     arabic = strip_folklib_footnotes(str(rec.get("hadith") or ""))
     head = arabic[:UNIFY_AR_HEAD]
     body = arabic if len(arabic) <= UNIFY_BODY_BUDGET else arabic[:UNIFY_BODY_BUDGET]
     topics = len(rec.get("mentions") or []) + len(rec.get("semantic_nodes") or [])
+    need_source_book = extract_source_book and not str(rec.get("source_book") or "").strip()
+    is_exhaustive = bool(rec.get("is_encyclopedic") or looks_encyclopedic(rec))
+    system = unify_prompt(
+        require_topics=topics < 1,
+        is_exhaustive=is_exhaustive,
+        extract_source_book=need_source_book,
+    )
     return {
-        "system": unify_prompt(require_topics=topics < 1, is_exhaustive=False),
-        "user": f"Isnad / opening:\n{head}\n\nMatn:\n{body}",
+        "system": system,
+        "user": (
+            f"Isnad / opening:\n{head}\n\nMatn:\n{body}\n\n"
+            "Re-extract `mentions` thoroughly from the complete assembled matn: "
+            "include active matn characters (`type: person`), core concepts, "
+            "pronominal/implicit concepts, and the closing verdict/outcome; "
+            "avoid near-duplicate padding and trivial tokens."
+        ),
     }
 
 
@@ -141,8 +166,11 @@ def _gemini_fill(rec: dict, text: str, known: list[str], frag: int, chunks: int,
             f"extraction round {round_n}.\n"
             f"Already extracted (do NOT repeat these texts): {known_preview}\n\n"
             f"{text}\n\n"
-            "Return the NEXT batch of distinct enumerated items still missing "
-            "from the list above. Prefer up to 12 new mentions this round."
+            "Return the NEXT batch of distinct meaningful mentions still missing "
+            "from the list above (including active matn characters, pronominal/implicit "
+            "concepts, and any closing verdict/outcome in this fragment; skip trivial "
+            "list tokens like individual alphabet letters and avoid near-duplicate padding). "
+            "Prefer up to 12 new mentions this round."
         ),
     }
 
@@ -194,13 +222,29 @@ class HadithPhase1MCPServer:
             self._session_task_count = 0
             self._current_session_id = session_id
 
-    def _get_prepared_units(self, pipeline: str, path: Path) -> list[Any]:
-        key = str(path.resolve())
+    def _get_prepared_units(
+        self, pipeline: str, path: Path, *, split_commentary: bool = False
+    ) -> list[Any]:
+        key = f"{path.resolve()}|sc={int(split_commentary)}"
         if key not in self._prepared_units_cache:
             self._prepared_units_cache[key] = prepare_units(
-                pipeline, parse_file(path), self.settings
+                pipeline,
+                parse_file(path),
+                self.settings,
+                split_commentary=split_commentary,
             )
         return self._prepared_units_cache[key]
+
+    def _prepared_units_for(self, spec: Any, path: Path) -> list[Any]:
+        split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
+        if not split_commentary:
+            return self._get_prepared_units(spec.pipeline, path)
+        try:
+            return self._get_prepared_units(
+                spec.pipeline, path, split_commentary=True
+            )
+        except TypeError:
+            return self._get_prepared_units(spec.pipeline, path)
 
     def _resolve_source_path(self, book_id: str, source_name: str) -> str:
         spec = resolve_book(book_id, self.settings.raw_data_dir)
@@ -219,6 +263,7 @@ class HadithPhase1MCPServer:
             "last_receipt": None,
             "unify_attempts": {},
             "unify_receipts": {},
+            "last_source": None,
         }
         if isinstance(raw, dict):
             meta["applied_locator"] = raw.get("applied_locator")
@@ -228,6 +273,8 @@ class HadithPhase1MCPServer:
                 meta["unify_attempts"] = dict(raw["unify_attempts"])
             if isinstance(raw.get("unify_receipts"), dict):
                 meta["unify_receipts"] = dict(raw["unify_receipts"])
+            if isinstance(raw.get("last_source"), dict):
+                meta["last_source"] = dict(raw["last_source"])
         return buf, pending, meta
 
     def _save(
@@ -250,12 +297,15 @@ class HadithPhase1MCPServer:
             payload["unify_attempts"] = meta["unify_attempts"]
         if meta.get("unify_receipts"):
             payload["unify_receipts"] = meta["unify_receipts"]
+        if meta.get("last_source"):
+            payload["last_source"] = meta["last_source"]
         empty = (
             payload["open"] is None
             and not payload["pending_unify"]
             and "applied_locator" not in payload
             and "unify_receipts" not in payload
             and "unify_attempts" not in payload
+            and "last_source" not in payload
         )
         self.state.set_hadith_buffer(book, source, None if empty else payload)
 
@@ -364,6 +414,8 @@ class HadithPhase1MCPServer:
         pending: list[dict],
         meta: dict,
         max_tasks: int,
+        *,
+        extract_source_book: bool = False,
     ) -> dict[str, Any]:
         rec = pending[0]
         if self._fill_open(rec):
@@ -395,8 +447,8 @@ class HadithPhase1MCPServer:
             }
         multi = rec.get("page_start") != rec.get("page_end")
         topics = len(self._mention_rows(rec)) + len(rec.get("semantic_nodes") or [])
-        prompt = _gemini_unify(rec)
-        return {
+        prompt = _gemini_unify(rec, extract_source_book=extract_source_book)
+        task: dict[str, Any] = {
             "task_type": "unify",
             "task_id": self._unify_task_id(book, source_name, rec),
             "locator": rec.get("locator") or "",
@@ -414,6 +466,9 @@ class HadithPhase1MCPServer:
             "reason": "multi_page_assembled" if multi else "quality_enrichment",
             "session_remaining": self._remaining(max_tasks),
         }
+        if extract_source_book:
+            task["existing_source_book"] = str(rec.get("source_book") or "")
+        return task
 
     def get_next_hadith_task(
         self,
@@ -438,6 +493,9 @@ class HadithPhase1MCPServer:
                 ),
             }
         spec = resolve_book(book, self.settings.raw_data_dir)
+        book = getattr(spec, "book_id", book)
+        split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
+        extract_source_book = bool(getattr(spec, "extract_source_book", False))
         for path in spec.files:
             source = str(path)
             source_name = path.name
@@ -451,14 +509,20 @@ class HadithPhase1MCPServer:
                     pending,
                     meta,
                     max_tasks_per_session,
+                    extract_source_book=extract_source_book,
                 )
-            units = self._get_prepared_units(spec.pipeline, path)
+            units = self._prepared_units_for(spec, path)
             progress = self.state.get_hadith_progress(book, source)
             nxt = self._next_content_unit(
                 book, source, units, progress, advance_skips=True
             )
             if nxt is not None:
-                prompt = _gemini_page(nxt.locator, nxt.text)
+                prompt = _gemini_page(
+                    nxt.locator,
+                    nxt.text,
+                    split_commentary=split_commentary,
+                    extract_source_book=extract_source_book,
+                )
                 return {
                     "task_type": "extract_page",
                     "task_id": f"page:{book}:{source_name}:{nxt.locator}",
@@ -482,6 +546,7 @@ class HadithPhase1MCPServer:
                     pending,
                     meta,
                     max_tasks_per_session,
+                    extract_source_book=extract_source_book,
                 )
         return {
             "task_type": "completed",
@@ -506,7 +571,10 @@ class HadithPhase1MCPServer:
         locator = parsed["locator"]
         source = self._resolve_source_path(book_id, source_name)
         spec = resolve_book(book_id, self.settings.raw_data_dir)
-        units = self._get_prepared_units(spec.pipeline, Path(source))
+        book_id = getattr(spec, "book_id", book_id)
+        split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
+        extract_source_book = bool(getattr(spec, "extract_source_book", False))
+        units = self._prepared_units_for(spec, Path(source))
         buf, pending, meta = self._load(book_id, source)
 
         if meta.get("applied_locator") == locator and meta.get("last_receipt"):
@@ -556,6 +624,17 @@ class HadithPhase1MCPServer:
                     ),
                 }
 
+        ls = meta.get("last_source") if extract_source_book else None
+        prev_source = (
+            (
+                str(ls.get("book") or ""),
+                list(ls.get("books") or []),
+                str(ls.get("kitab") or ""),
+                str(ls.get("bab") or ""),
+            )
+            if isinstance(ls, dict) and ls.get("book")
+            else None
+        )
         complete, buf = consume_page(
             unit.locator,
             unit.text,
@@ -564,7 +643,32 @@ class HadithPhase1MCPServer:
             next_text,
             unit.quran_refs,
             (unit.kitab, unit.bab),
+            split_commentary=split_commentary,
+            extract_source_book=extract_source_book,
+            prev_source=prev_source,
         )
+        if extract_source_book:
+            if buf is not None and (buf.source_book or buf.source_books):
+                meta["last_source"] = {
+                    "book": buf.source_book or buf.source_books[0],
+                    "books": list(buf.source_books or [buf.source_book]),
+                    "kitab": buf.kitab,
+                    "bab": buf.bab,
+                }
+            elif complete:
+                last_rec = complete[-1]
+                sb = str(last_rec.get("source_book") or "")
+                sbs = list(last_rec.get("source_books") or ([sb] if sb else []))
+                meta["last_source"] = (
+                    {
+                        "book": sb,
+                        "books": sbs,
+                        "kitab": str(last_rec.get("kitab") or ""),
+                        "bab": str(last_rec.get("bab") or ""),
+                    }
+                    if sb
+                    else None
+                )
         flushed = 0
         for record in complete:
             # assemble() already grounded these mentions. Do not ground again.
@@ -649,6 +753,7 @@ class HadithPhase1MCPServer:
         ravis: list[str] | None = None,
         mentions: list[dict[str, Any]] | None = None,
         quotes: list[dict[str, Any]] | None = None,
+        source_book: str = "",
         max_tasks_per_session: int = 10,
     ) -> dict[str, Any]:
         parsed = _parse_task_id(task_id)
@@ -656,6 +761,8 @@ class HadithPhase1MCPServer:
             return {"ok": False, "error": f"Invalid unify task_id: {task_id}"}
         book_id = parsed["book"]
         source_name = parsed["source"]
+        spec = resolve_book(book_id, self.settings.raw_data_dir)
+        book_id = getattr(spec, "book_id", book_id)
         source = self._resolve_source_path(book_id, source_name)
         buf, pending, meta = self._load(book_id, source)
         if not pending:
@@ -700,6 +807,7 @@ class HadithPhase1MCPServer:
             ravis=list(ravis or []),
             mentions=mentions or [],
             quotes=quotes,
+            source_book=source_book,
             max_tasks=max_tasks_per_session,
         )
 
@@ -815,6 +923,7 @@ class HadithPhase1MCPServer:
         ravis: list[str],
         mentions: list[dict],
         quotes: list[dict] | None,
+        source_book: str = "",
         max_tasks: int,
     ) -> dict[str, Any]:
         rec = pending[0]
@@ -859,6 +968,11 @@ class HadithPhase1MCPServer:
         rec["mentions"] = merged
         if quotes is not None:
             rec["quotes"] = list(quotes)
+        clean_src = " ".join(str(source_book or "").split()).strip()
+        if clean_src and not str(rec.get("source_book") or "").strip():
+            rec["source_book"] = clean_src
+            if not rec.get("source_books"):
+                rec["source_books"] = [clean_src]
         persist_complete_hadith(
             self.state,
             book_id=book_id,
@@ -879,23 +993,81 @@ class HadithPhase1MCPServer:
         self._save(book_id, source, buf, pending, meta)
         return receipt
 
+    def _last_job_timestamp(self, book: str) -> str | None:
+        log_path = JOB_LOG_DIR / f"{_safe_book(book)}.jsonl"
+        if not log_path.exists():
+            return None
+        try:
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            for raw in reversed(lines):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                row = json.loads(raw)
+                ts = row.get("ts")
+                if ts:
+                    return str(ts)
+                break
+        except Exception:
+            return None
+        return None
+
     def get_session_status(self, book: str | None = None) -> dict[str, Any]:
         book = _named_book(book)
-        counts = self.state.counts(book)
         spec = resolve_book(book, self.settings.raw_data_dir)
+        book = getattr(spec, "book_id", book)
+        counts = self.state.counts(book)
         total_pending = 0
+        has_open_buffer = False
+        completed_volumes = 0
+        next_volume: str | None = None
+        next_locator: str | None = None
+        next_task_type: str | None = None
         current: dict[str, str] = {}
         for path in spec.files:
             source = str(path)
-            _buf, pending, _meta = self._load(book, source)
+            buf, pending, _meta = self._load(book, source)
             total_pending += len(pending)
+            if buf is not None:
+                has_open_buffer = True
             loc = self.state.get_hadith_progress(book, source)
             if loc:
                 current[path.name] = loc
+            if next_task_type is None:
+                if pending:
+                    rec = pending[0]
+                    next_volume = path.name
+                    next_locator = str(rec.get("locator") or "")
+                    next_task_type = (
+                        "mentions_fill" if self._fill_open(rec) else "unify"
+                    )
+                else:
+                    units = self._prepared_units_for(spec, path)
+                    nxt = self._next_content_unit(
+                        book, source, units, loc, advance_skips=False
+                    )
+                    if nxt is not None:
+                        next_volume = path.name
+                        next_locator = nxt.locator
+                        next_task_type = "extract_page"
+                    elif buf is not None:
+                        next_volume = path.name
+                        next_locator = buf.page_end
+                        next_task_type = "unify"
+                    else:
+                        completed_volumes += 1
         return {
             "book": book,
             "counts": counts,
+            "total_volumes": len(spec.files),
+            "completed_volumes": completed_volumes,
             "total_pending_unify": total_pending,
+            "has_open_buffer": has_open_buffer,
+            "next_volume": next_volume,
+            "next_locator": next_locator,
+            "next_task_type": next_task_type,
+            "completed": next_task_type is None and total_pending == 0,
+            "last_job_ts": self._last_job_timestamp(book),
             "current_locators": current,
             "session_tasks_completed": self._session_task_count,
             "session_id": self._current_session_id,
@@ -1041,6 +1213,7 @@ def _dispatch(server: HadithPhase1MCPServer, name: str, args: dict) -> dict:
                 ravis=args.get("ravis") or [],
                 mentions=args.get("mentions") or [],
                 quotes=args.get("quotes"),
+                source_book=args.get("source_book", ""),
                 max_tasks_per_session=int(args.get("max_tasks_per_session", 10)),
             )
         elif name == "get_session_status":
@@ -1109,6 +1282,7 @@ def _tool_specs() -> list[dict]:
                                 "quotes": {"type": "array"},
                                 "hadith_fa": {"type": "string"},
                                 "hadith_en": {"type": "string"},
+                                "source_book": {"type": "string"},
                                 "is_encyclopedic": {"type": "boolean"},
                             },
                             "required": ["marker", "mentions", "ravis", "hadith_fa", "hadith_en"],
@@ -1122,7 +1296,8 @@ def _tool_specs() -> list[dict]:
             "name": "submit_unify_result",
             "description": (
                 "Submit a mentions_fill batch (mentions only) or the final "
-                "unify (hadith_fa, hadith_en, ravis, mentions, quotes)."
+                "unify (hadith_fa, hadith_en, ravis, thoroughly re-extracted "
+                "mentions across the complete matn, quotes)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1133,6 +1308,7 @@ def _tool_specs() -> list[dict]:
                     "ravis": {"type": "array", "items": {"type": "string"}},
                     "mentions": {"type": "array", "items": mention},
                     "quotes": {"type": "array"},
+                    "source_book": {"type": "string"},
                 },
                 "required": ["task_id"],
             },

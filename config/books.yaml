@@ -22,6 +22,37 @@ yahzar-al-faqih:
   globs:
     - hadith/yahzar-al-faqih-*.txt
 
+estebsar:
+  pipeline: hadith
+  description: Al-Istibsar of Shaykh al-Tusi
+  globs:
+    - hadith/estebsar-*.txt
+
+tahziba-al-ahkam:
+  pipeline: hadith
+  description: Tahdhib al-Ahkam of Shaykh al-Tusi
+  globs:
+    - hadith/tahziba-al-ahkam-*.txt
+
+bihar-al-anvar:
+  pipeline: hadith
+  description: Bihar al-Anwar of Allama al-Majlisi
+  aliases:
+    - bahar-al-anwar
+  globs:
+    - bihar-al-anvar/bihar-al-anvar-*.txt
+  numeric_volume_sort: true
+  # Active Phase 1 scope: Vols 1-72 (Aqaid, Tawhid, Nubuwwah, Imamah/Seerah,
+  # Sama' wa Alam, Akhlaq/Adab). Defer Vols 73-101 (Fiqh overlap) and 102-110
+  # (ijazat, bibliographies, non-hadith indices).
+  include_volumes:
+    - [1, 72]
+  exclude_volumes:
+    - [73, 101]
+    - [102, 110]
+  split_commentary_blocks: true
+  extract_source_book: true
+
 sahifa:
   pipeline: hadith
   description: Al-Sahifa al-Sajjadiyya (add files under hadith/ or sahifa/)
