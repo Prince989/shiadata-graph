@@ -492,3 +492,123 @@ def test_two_mentions_do_not_finish_encyclopedic_fill(monkeypatch):
     nxt = server.get_next_hadith_task(book=BOOK)
     assert nxt["task_type"] == "mentions_fill"
     assert nxt["task_id"] != task["task_id"]
+
+
+def test_submit_hadith_page_rejects_empty_hadiths_with_starts_or_continuation(monkeypatch):
+    state = MemState()
+    p1_text = (
+        "1 - عن محمد بن يحيى عن أحمد بن محمد عن أبي عبد الله عليه السلام قال : "
+        "العقل حجة الله على العباد في أمور الدين كلها بلا استثناء"
+    )
+    units = [_unit("p1", p1_text)]
+    server = _server(monkeypatch, units, state)
+    res_starts = server.submit_hadith_page("page:vasael-o-shia:vasael-o-shia-1.txt:p1", [])
+    assert res_starts["ok"] is False
+    assert "empty" in res_starts["error"].lower()
+    assert state.progress == {}
+
+    # Active continuation buffer with leading text on p2 also rejects hadiths=[]
+    state2 = MemState()
+    buf = OpenHadith(marker="1 -", page_start="p1", page_end="p1")
+    buf.append_slice("p1", p1_text, "ترجمه", "First half")
+    state2.set_hadith_buffer(BOOK, SOURCE, _dump_resume_buffer(buf, []))
+    state2.set_hadith_progress(BOOK, SOURCE, "p1")
+    p2_text = (
+        "وبقية الكلام من الحديث الشريف في بيان فضائل العلم والعمل الصالح "
+        "والتقوى واليقين بالله عز وجل إلى آخر الخطبة المباركة."
+    )
+    units2 = [_unit("p1", p1_text), _unit("p2", p2_text)]
+    server2 = _server(monkeypatch, units2, state2)
+    res_cont = server2.submit_hadith_page("page:vasael-o-shia:vasael-o-shia-1.txt:p2", [])
+    assert res_cont["ok"] is False
+    assert "continuation" in res_cont["error"].lower()
+    assert state2.progress[(BOOK, SOURCE)] == "p1"
+
+
+def test_submit_hadith_page_rejects_malformed_ravis_and_quotes(monkeypatch):
+    units = [
+        _unit(
+            "p1",
+            "1 - عن محمد بن يحيى عن أحمد بن محمد عن أبي عبد الله عليه السلام قال : "
+            "العقل حجة الله على العباد في أمور الدين كلها بلا استثناء",
+        )
+    ]
+    server = _server(monkeypatch, units, MemState())
+    base_item = {
+        "marker": "1 -",
+        "mentions": [{"text": "العقل", "type": "concept", "evidence": "العقل نور"}],
+        "ravis": ["أبو عبد الله"],
+        "quotes": [],
+        "hadith_fa": "عقل نور است.",
+        "hadith_en": "Intellect is light.",
+    }
+    bad_ravis = dict(base_item, ravis=[None])
+    res_r = server.submit_hadith_page("page:vasael-o-shia:vasael-o-shia-1.txt:p1", [bad_ravis])
+    assert res_r["ok"] is False
+    assert "ravis" in res_r["error"]
+
+    for bad_q in ([None], ["فكبكبوا"], [1], [{"text": "آية"}]):
+        bad_quotes = dict(base_item, quotes=bad_q)
+        res_q = server.submit_hadith_page("page:vasael-o-shia:vasael-o-shia-1.txt:p1", [bad_quotes])
+        assert res_q["ok"] is False
+        assert "quotes" in res_q["error"]
+
+
+def test_submit_unify_result_rejects_empty_mentions_and_bad_ravis_or_quotes(monkeypatch):
+    state = MemState()
+    state.set_hadith_buffer(
+        BOOK,
+        SOURCE,
+        {
+            "open": None,
+            "pending_unify": [
+                {
+                    "marker": "1 -",
+                    "locator": "p1",
+                    "page_start": "p1",
+                    "page_end": "p1",
+                    "hadith": "العقل حجة الله على العباد",
+                    "mentions": [
+                        {"text": "العقل", "type": "concept", "evidence": "العقل حجة الله"}
+                    ],
+                    "ravis": [],
+                    "quotes": [],
+                }
+            ],
+        },
+    )
+    server = _server(monkeypatch, [], state)
+    saved = _patch_persist(monkeypatch)
+    tid = "unify:vasael-o-shia:vasael-o-shia-1.txt:1 -"
+    good_mentions = [{"text": "حجة الله", "type": "concept", "evidence": "حجة الله على العباد"}]
+
+    res_empty_m = server.submit_unify_result(
+        tid, hadith_fa="عقل حجت خداست.", hadith_en="Intellect is God's proof.", mentions=[]
+    )
+    assert res_empty_m["ok"] is False
+    assert "mentions" in res_empty_m["error"]
+
+    res_null_r = server.submit_unify_result(
+        tid,
+        hadith_fa="عقل حجت خداست.",
+        hadith_en="Intellect is God's proof.",
+        ravis=[None],
+        mentions=good_mentions,
+    )
+    assert res_null_r["ok"] is False
+    assert "ravis" in res_null_r["error"]
+
+    for bad_q in ([None, None], ["فكبكبوا"], [1], [{"text": "فكبكبوا"}]):
+        res_bad_q = server.submit_unify_result(
+            tid,
+            hadith_fa="عقل حجت خداست.",
+            hadith_en="Intellect is God's proof.",
+            ravis=[],
+            quotes=bad_q,
+            mentions=good_mentions,
+        )
+        assert res_bad_q["ok"] is False
+        assert "quotes" in res_bad_q["error"]
+
+    assert saved == []
+    assert len(state.get_hadith_buffer(BOOK, SOURCE)["pending_unify"]) == 1

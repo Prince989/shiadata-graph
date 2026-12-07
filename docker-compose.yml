@@ -46,6 +46,7 @@ services:
       DATABASE_URL: postgresql://shiadata:${POSTGRES_PASSWORD:-shiadata}@postgres:5432/shiadata
       TZ: Asia/Tehran
     volumes:
+      - ./src:/app/src
       - ./data/raw_epubs:/app/data/raw_epubs:ro
       - ./data/output/phase1:/app/data/output/phase1
       - ./data/reports/phase1:/app/data/reports/phase1

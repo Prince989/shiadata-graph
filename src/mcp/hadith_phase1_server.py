@@ -20,9 +20,9 @@ from zoneinfo import ZoneInfo
 
 from config.paths import OUTPUT_DIR
 from config.settings import get_settings
-from src.extractors.chunkers import strip_folklib_footnotes
+from src.extractors.chunkers import split_page_structure_ex, strip_folklib_footnotes
 from src.mcp.job_log import JOB_LOG_DIR, _safe_book, record_job
-from src.models import HadithPageItem, Mention
+from src.models import HadithPageItem, Mention, QuotedSpan
 from src.pipelines.catalog import resolve_book
 from src.pipelines.grounding import ground_mentions
 from src.pipelines.hadith_accumulator import OpenHadith, consume_page
@@ -176,6 +176,41 @@ def _gemini_fill(rec: dict, text: str, known: list[str], frag: int, chunks: int,
 
 _FILL_BATCH = 12
 _TOPIC_ATTEMPTS = 3
+
+
+def _validate_ravis_and_quotes(
+    ravis: Any, quotes: Any
+) -> tuple[list[str], list[dict[str, Any]] | None]:
+    """Validate ravis (non-empty strings) and quotes ({text, kind} dicts)."""
+    clean_ravis: list[str] = []
+    if ravis is not None:
+        if not isinstance(ravis, list):
+            raise ValueError("`ravis` must be a list of strings.")
+        for idx, item in enumerate(ravis):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"`ravis[{idx}]` must be a non-empty string, got {type(item).__name__}."
+                )
+            clean_ravis.append(item)
+
+    clean_quotes: list[dict[str, Any]] | None = None
+    if quotes is not None:
+        if not isinstance(quotes, list):
+            raise ValueError("`quotes` must be a list of {text, kind} objects.")
+        clean_quotes = []
+        for idx, q in enumerate(quotes):
+            if not isinstance(q, dict):
+                raise ValueError(
+                    f"`quotes[{idx}]` must be a {{text, kind}} object, got {type(q).__name__}."
+                )
+            if "text" not in q or "kind" not in q:
+                raise ValueError(
+                    f"`quotes[{idx}]` must include both `text` and `kind` keys."
+                )
+            if not isinstance(q["text"], str) or not q["text"].strip():
+                raise ValueError(f"`quotes[{idx}].text` must be a non-empty string.")
+            clean_quotes.append(QuotedSpan(**q).model_dump())
+    return clean_ravis, clean_quotes
 
 
 def require_postgres_url() -> str:
@@ -611,9 +646,32 @@ class HadithPhase1MCPServer:
         unit = units[target_idx]
         next_text = units[target_idx + 1].text if target_idx + 1 < len(units) else None
 
+        if not isinstance(hadiths, list):
+            return {"ok": False, "error": "Validation failed: `hadiths` must be a list."}
+        leading, starts, _ = split_page_structure_ex(
+            strip_folklib_footnotes(unit.text),
+            unit.kitab,
+            unit.bab,
+            split_commentary=split_commentary,
+        )
+        if not hadiths and (starts or (buf is not None and bool(leading))):
+            return {
+                "ok": False,
+                "error": (
+                    "Validation failed: `hadiths` cannot be empty when the page has "
+                    "numbered starts or an active continuation buffer."
+                ),
+            }
+
         validated: list[dict] = []
         for item in hadiths:
+            if not isinstance(item, dict):
+                return {
+                    "ok": False,
+                    "error": f"Validation failed on hadith item: expected object, got {type(item).__name__}.",
+                }
             try:
+                _validate_ravis_and_quotes(item.get("ravis"), item.get("quotes"))
                 validated.append(HadithPageItem(**item).model_dump())
             except Exception as exc:
                 return {
@@ -783,6 +841,16 @@ class HadithPhase1MCPServer:
                 "ok": False,
                 "error": f"task_id does not match the pending narration '{marker}'",
             }
+        if not isinstance(mentions, list) or not mentions:
+            return {
+                "ok": False,
+                "error": "Validation failed: `mentions` must be a non-empty list.",
+            }
+        try:
+            clean_ravis, clean_quotes = _validate_ravis_and_quotes(ravis, quotes)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Validation failed: {exc}"}
+
         if parsed["kind"] == "fill":
             return self._submit_fill(
                 task_id=task_id,
@@ -792,7 +860,7 @@ class HadithPhase1MCPServer:
                 buf=buf,
                 pending=pending,
                 meta=meta,
-                mentions=mentions or [],
+                mentions=mentions,
                 max_tasks=max_tasks_per_session,
             )
         return self._submit_final_unify(
@@ -804,9 +872,9 @@ class HadithPhase1MCPServer:
             meta=meta,
             hadith_fa=hadith_fa,
             hadith_en=hadith_en,
-            ravis=list(ravis or []),
-            mentions=mentions or [],
-            quotes=quotes,
+            ravis=clean_ravis,
+            mentions=mentions,
+            quotes=clean_quotes,
             source_book=source_book,
             max_tasks=max_tasks_per_session,
         )
@@ -816,6 +884,10 @@ class HadithPhase1MCPServer:
     ) -> tuple[list, list]:
         cleaned: list[dict] = []
         for item in mentions:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Each mention must be an object, got {type(item).__name__}."
+                )
             try:
                 cleaned.append(Mention(**item).model_dump())
             except Exception as exc:
@@ -943,7 +1015,7 @@ class HadithPhase1MCPServer:
                 "error": "unify requires hadith_fa and hadith_en covering the full matn.",
             }
         matn = str(rec.get("hadith") or "")
-        quote_rows = list(rec.get("quotes") or [])
+        quote_rows = list(quotes if quotes is not None else (rec.get("quotes") or []))
         try:
             kept, _dropped = self._ground_new(mentions, matn, ravis, quote_rows)
         except ValueError as exc:
