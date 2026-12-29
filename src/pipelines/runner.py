@@ -40,15 +40,25 @@ def locator_matches_page(
     page: str,
     volume: int | str | None = None,
 ) -> bool:
-    """True when a unit locator is the requested print page (debug targeting).
+    """True when a unit locator is the requested print page or ayah (debug).
 
-    `page` may be a bare number (`30`) or a locator fragment
-    (`جلد 1 - صفحه 30`). Optional `volume` further requires `جلد N`.
+    Hadith: bare number (`30`) or fragment (`جلد 1 - صفحه 30`). Optional
+    `volume` further requires `جلد N`.
+
+    Tafsir: `37:88` (any unit whose expanded range contains that ayah) or a
+    locator fragment (`سوره 37 - آیات 71-113`).
     """
     loc = str(locator or "").strip()
     want = str(page or "").strip()
     if not loc or not want:
         return False
+    ayah = re.fullmatch(r"(\d{1,3}):(\d{1,3})", want)
+    if ayah:
+        from src.extractors.quran_refs import expand_mizan_locator
+
+        return want in expand_mizan_locator(loc)
+    if "سوره" in loc:
+        return want in loc
     if "صفحه" in want or "جلد" in want:
         if want not in loc and loc != want:
             return False
@@ -61,6 +71,87 @@ def locator_matches_page(
     return bool(re.search(rf"جلد\s*{re.escape(vol)}(?!\d)", loc))
 
 
+def _split_resume_buffer(
+    raw: dict | None,
+) -> tuple[OpenHadith | None, list[dict]]:
+    """Load open spanning buffer + assembled hadiths still waiting on unify.
+
+    Legacy rows were a bare OpenHadith dict. New rows wrap both channels so a
+    quota death mid-unify cannot drop a closed multi-page narration while
+    progress has already walked past its pages.
+    """
+    if not raw:
+        return None, []
+    if "open" in raw or "pending_unify" in raw:
+        open_raw = raw.get("open")
+        pending = [p for p in (raw.get("pending_unify") or []) if isinstance(p, dict)]
+        buf = OpenHadith.from_dict(open_raw) if open_raw else None
+        return buf, pending
+    return OpenHadith.from_dict(raw), []
+
+
+def _dump_resume_buffer(
+    buf: OpenHadith | None, pending: list[dict] | None
+) -> dict | None:
+    pending = [p for p in (pending or []) if isinstance(p, dict)]
+    if buf is None and not pending:
+        return None
+    return {
+        "open": buf.to_dict() if buf else None,
+        "pending_unify": pending,
+    }
+
+
+def _unify_and_persist_one(
+    *,
+    state: StateManager,
+    agent: GeminiAgent,
+    book_id: str,
+    source: str,
+    rec: dict,
+    output_dir: Path,
+    force: bool = False,
+    extract_source_book: bool = False,
+) -> bool:
+    """Unify+persist one assembled hadith. True if flushed OK, False if ERROR row.
+
+    Propagates AllKeysExhausted / ProviderServerError so the caller can stash
+    this record and any still-waiting siblings in the resume buffer.
+    """
+    try:
+        out = unify_assembled_hadith(
+            agent, rec, extract_source_book=extract_source_book
+        )
+    except StructuredOutputError as exc:
+        logger.error(
+            "phase1 unify mentions failed %s: %s",
+            rec.get("marker") or rec.get("locator"),
+            exc,
+        )
+        persist_complete_hadith(
+            state,
+            book_id=book_id,
+            source_path=source,
+            payload=remap_hadith_payload(dict(rec)),
+            output_dir=output_dir,
+            status=ChunkStatus.ERROR,
+            error=str(exc)[:2000],
+            force=force,
+            day_report=getattr(agent, "day_report", None),
+        )
+        return False
+    persist_complete_hadith(
+        state,
+        book_id=book_id,
+        source_path=source,
+        payload=out,
+        output_dir=output_dir,
+        force=force,
+        day_report=getattr(agent, "day_report", None),
+    )
+    return True
+
+
 def _flush_open_hadith(
     *,
     state: StateManager,
@@ -70,39 +161,22 @@ def _flush_open_hadith(
     buf: OpenHadith | None,
     output_dir: Path,
     force: bool = False,
+    extract_source_book: bool = False,
 ) -> tuple[int, int]:
     """Assemble and persist a trailing open buffer. Returns (flushed, errors)."""
     if buf is None:
         return 0, 0
-    assembled = buf.assemble()
-    try:
-        rec = unify_assembled_hadith(agent, assembled)
-    except StructuredOutputError as exc:
-        logger.error(
-            "phase1 unify mentions failed %s: %s",
-            assembled.get("marker") or assembled.get("locator"),
-            exc,
-        )
-        persist_complete_hadith(
-            state,
-            book_id=book_id,
-            source_path=source,
-            payload=remap_hadith_payload(dict(assembled)),
-            output_dir=output_dir,
-            status=ChunkStatus.ERROR,
-            error=str(exc)[:2000],
-            force=force,
-        )
-        return 0, 1
-    persist_complete_hadith(
-        state,
+    ok = _unify_and_persist_one(
+        state=state,
+        agent=agent,
         book_id=book_id,
-        source_path=source,
-        payload=rec,
+        source=source,
+        rec=buf.assemble(),
         output_dir=output_dir,
         force=force,
+        extract_source_book=extract_source_book,
     )
-    return 1, 0
+    return (1, 0) if ok else (0, 1)
 
 
 def parse_file(path: Path):
@@ -111,9 +185,15 @@ def parse_file(path: Path):
     return parse_txt(path)
 
 
-def prepare_units(pipeline: str, units, settings: Settings):
+def prepare_units(
+    pipeline: str,
+    units,
+    settings: Settings,
+    *,
+    split_commentary: bool = False,
+):
     if pipeline == "hadith":
-        return hadith_pipe.prepare(units)
+        return hadith_pipe.prepare(units, split_commentary=split_commentary)
     if pipeline == "tafsir":
         return tafsir_pipe.prepare(units)
     if pipeline == "history":
@@ -134,17 +214,24 @@ def ingest_book(
 ) -> int:
     settings = settings or get_settings()
     spec = resolve_book(book_id, raw_dir or settings.raw_data_dir)
+    canonical_book = getattr(spec, "book_id", book_id)
+    split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
     rows = []
     remaining = limit
     for path in spec.files:
-        units = prepare_units(spec.pipeline, parse_file(path), settings)
+        units = prepare_units(
+            spec.pipeline,
+            parse_file(path),
+            settings,
+            split_commentary=split_commentary,
+        )
         for unit in units:
             if remaining is not None and remaining <= 0:
                 break
             rows.append(
                 {
-                    "id": chunk_id(book_id, unit.locator, unit.text),
-                    "book_id": book_id,
+                    "id": chunk_id(canonical_book, unit.locator, unit.text),
+                    "book_id": canonical_book,
                     "pipeline": spec.pipeline,
                     "locator": unit.locator,
                     "source_path": unit.source_path,
@@ -169,6 +256,9 @@ def run_hadith_phase1(
     volume: int | str | None = None,
 ) -> dict[str, int]:
     spec = resolve_book(book_id, raw_dir or settings.raw_data_dir)
+    book_id = getattr(spec, "book_id", book_id)
+    split_commentary = bool(getattr(spec, "split_commentary_blocks", False))
+    extract_source_book = bool(getattr(spec, "extract_source_book", False))
     output_dir = OUTPUT_DIR / "phase1"
     job_id = state.record_job("phase1", book_id)
     flushed = 0
@@ -182,13 +272,20 @@ def run_hadith_phase1(
     page_filter = str(page).strip() if page else None
     last_source: str | None = None
     last_buf: OpenHadith | None = None
+    last_pending: list[dict] = []
     try:
         for path in spec.files:
             if stop or (remaining is not None and remaining <= 0):
                 break
             source = str(path)
             last_source = source
-            all_units = prepare_units("hadith", parse_file(path), settings)
+            all_units = prepare_units(
+                "hadith",
+                parse_file(path),
+                settings,
+                split_commentary=split_commentary,
+            )
+            pending: list[dict] = []
             if page_filter:
                 target_indexes = [
                     i
@@ -213,14 +310,42 @@ def run_hadith_phase1(
                 next_by_pos = None
                 target_indexes: list[int] = []
                 last = state.get_hadith_progress(book_id, source)
+                logger.info(
+                    "hadith resume %s %s",
+                    path.name,
+                    last if last else "from the start",
+                )
                 start_i = 0
                 if last:
                     for i, unit in enumerate(ordered):
                         if unit.locator == last:
                             start_i = i + 1
                             break
-                raw_buf = state.get_hadith_buffer(book_id, source)
-                buf = OpenHadith.from_dict(raw_buf) if raw_buf else None
+                buf, pending = _split_resume_buffer(
+                    state.get_hadith_buffer(book_id, source)
+                )
+                # Finish hadiths that closed before quota died mid-unify, before
+                # walking further pages (otherwise progress skips their span).
+                while pending:
+                    last_pending = list(pending)
+                    last_buf = buf
+                    if _unify_and_persist_one(
+                        state=state,
+                        agent=agent,
+                        book_id=book_id,
+                        source=source,
+                        rec=pending[0],
+                        output_dir=output_dir,
+                        extract_source_book=extract_source_book,
+                    ):
+                        flushed += 1
+                    else:
+                        errors += 1
+                    pending.pop(0)
+                    state.set_hadith_buffer(
+                        book_id, source, _dump_resume_buffer(buf, pending)
+                    )
+                last_pending = []
             last_buf = buf
             i = start_i
             while i < len(ordered):
@@ -240,13 +365,18 @@ def run_hadith_phase1(
                     i += 1
                     continue
                 try:
-                    page_payload = extract_hadith_page(agent, unit)
+                    page_payload = extract_hadith_page(
+                        agent,
+                        unit,
+                        split_commentary=split_commentary,
+                        extract_source_book=extract_source_book,
+                    )
                 except StructuredOutputError as exc:
                     errors += 1
                     logger.error("phase1 JSON failed %s: %s", unit.locator, exc)
                     if not page_filter:
                         state.set_hadith_buffer(
-                            book_id, source, buf.to_dict() if buf else None
+                            book_id, source, _dump_resume_buffer(buf, pending)
                         )
                     stop = True
                     break
@@ -259,7 +389,7 @@ def run_hadith_phase1(
                     )
                     if not page_filter:
                         state.set_hadith_buffer(
-                            book_id, source, buf.to_dict() if buf else None
+                            book_id, source, _dump_resume_buffer(buf, pending)
                         )
                     raise
                 items = [it for it in (page_payload.get("hadiths") or []) if isinstance(it, dict)]
@@ -271,40 +401,33 @@ def run_hadith_phase1(
                     next_text,
                     unit.quran_refs,
                     (unit.kitab, unit.bab),
+                    split_commentary=split_commentary,
+                    extract_source_book=extract_source_book,
                 )
                 last_buf = buf
-                for rec in complete:
-                    try:
-                        rec = unify_assembled_hadith(agent, rec)
-                    except StructuredOutputError as exc:
-                        errors += 1
-                        logger.error(
-                            "phase1 unify mentions failed %s: %s",
-                            rec.get("marker") or unit.locator,
-                            exc,
-                        )
-                        persist_complete_hadith(
-                            state,
-                            book_id=book_id,
-                            source_path=source,
-                            payload=remap_hadith_payload(dict(rec)),
-                            output_dir=output_dir,
-                            status=ChunkStatus.ERROR,
-                            error=str(exc)[:2000],
-                            force=bool(page_filter),
-                        )
-                        continue
-                    persist_complete_hadith(
-                        state,
+                pending = list(complete)
+                last_pending = list(pending)
+                while pending:
+                    last_pending = list(pending)
+                    if _unify_and_persist_one(
+                        state=state,
+                        agent=agent,
                         book_id=book_id,
-                        source_path=source,
-                        payload=rec,
+                        source=source,
+                        rec=pending[0],
                         output_dir=output_dir,
                         force=bool(page_filter),
-                    )
-                    flushed += 1
+                        extract_source_book=extract_source_book,
+                    ):
+                        flushed += 1
+                    else:
+                        errors += 1
+                    pending.pop(0)
+                last_pending = []
                 if not page_filter:
-                    state.set_hadith_buffer(book_id, source, buf.to_dict() if buf else None)
+                    state.set_hadith_buffer(
+                        book_id, source, _dump_resume_buffer(buf, pending)
+                    )
                     state.set_hadith_progress(book_id, source, unit.locator)
                 pages += 1
                 if remaining is not None:
@@ -313,68 +436,101 @@ def run_hadith_phase1(
             if stop:
                 break
             # Targeted --page left an open buffer because the next printed page
-            # continues the last hadith: fetch that page only to close the
-            # spanning marker (do not flush that page's new numbered hadiths).
+            # continues the last hadith: follow pages until the spanning marker
+            # closes (do not flush those pages' new numbered hadiths).
             if page_filter and buf and target_indexes:
                 next_i = target_indexes[-1] + 1
-                if next_i < len(all_units):
+                lookahead = 0
+                max_lookahead = 12
+                while buf is not None and next_i < len(all_units) and lookahead < max_lookahead:
                     unit = all_units[next_i]
-                    if not should_skip(unit.text, settings.skip_min_chars):
+                    following = (
+                        all_units[next_i + 1].text
+                        if next_i + 1 < len(all_units)
+                        else None
+                    )
+                    if should_skip(unit.text, settings.skip_min_chars):
+                        next_i += 1
+                        lookahead += 1
+                        continue
+                    try:
+                        page_payload = extract_hadith_page(
+                            agent,
+                            unit,
+                            split_commentary=split_commentary,
+                            extract_source_book=extract_source_book,
+                        )
+                    except StructuredOutputError as exc:
+                        errors += 1
+                        logger.error(
+                            "phase1 JSON failed %s (lookahead): %s",
+                            unit.locator,
+                            exc,
+                        )
+                        break
+                    except ProviderServerError:
+                        raise
+                    items = [
+                        it
+                        for it in (page_payload.get("hadiths") or [])
+                        if isinstance(it, dict)
+                    ]
+                    closed, buf = close_open_hadith_with_page(
+                        unit.locator,
+                        unit.text,
+                        items,
+                        buf,
+                        unit.quran_refs,
+                        next_text=following,
+                        force_close=False,
+                        split_commentary=split_commentary,
+                        extract_source_book=extract_source_book,
+                    )
+                    last_buf = buf
+                    lookahead += 1
+                    next_i += 1
+                    logger.info(
+                        "phase1 --page lookahead %s (open=%s)",
+                        unit.locator,
+                        buf is not None,
+                    )
+                    if closed is not None:
                         try:
-                            page_payload = extract_hadith_page(agent, unit)
+                            rec = unify_assembled_hadith(
+                                agent,
+                                closed,
+                                extract_source_book=extract_source_book,
+                            )
                         except StructuredOutputError as exc:
                             errors += 1
                             logger.error(
-                                "phase1 JSON failed %s (lookahead): %s",
-                                unit.locator,
+                                "phase1 unify mentions failed %s: %s",
+                                closed.get("marker") or unit.locator,
                                 exc,
                             )
-                        except ProviderServerError:
-                            raise
-                        else:
-                            items = [
-                                it
-                                for it in (page_payload.get("hadiths") or [])
-                                if isinstance(it, dict)
-                            ]
-                            closed, buf = close_open_hadith_with_page(
-                                unit.locator,
-                                unit.text,
-                                items,
-                                buf,
-                                unit.quran_refs,
+                            persist_complete_hadith(
+                                state,
+                                book_id=book_id,
+                                source_path=source,
+                                payload=remap_hadith_payload(dict(closed)),
+                                output_dir=output_dir,
+                                status=ChunkStatus.ERROR,
+                                error=str(exc)[:2000],
+                                force=True,
+                                day_report=getattr(agent, "day_report", None),
                             )
-                            last_buf = buf
-                            if closed is not None:
-                                try:
-                                    rec = unify_assembled_hadith(agent, closed)
-                                except StructuredOutputError as exc:
-                                    errors += 1
-                                    logger.error(
-                                        "phase1 unify mentions failed %s: %s",
-                                        closed.get("marker") or unit.locator,
-                                        exc,
-                                    )
-                                    persist_complete_hadith(
-                                        state,
-                                        book_id=book_id,
-                                        source_path=source,
-                                        payload=remap_hadith_payload(dict(closed)),
-                                        output_dir=output_dir,
-                                        status=ChunkStatus.ERROR,
-                                        error=str(exc)[:2000],
-                                        force=True,
-                                    )
-                                else:
-                                    persist_complete_hadith(
-                                        state,
-                                        book_id=book_id,
-                                        source_path=source,
-                                        payload=rec,
-                                        output_dir=output_dir,
-                                        force=True,
-                                    )
-                                    flushed += 1
+                        else:
+                            persist_complete_hadith(
+                                state,
+                                book_id=book_id,
+                                source_path=source,
+                                payload=rec,
+                                output_dir=output_dir,
+                                force=True,
+                                day_report=getattr(agent, "day_report", None),
+                            )
+                            flushed += 1
+                        break
             # End of volume, or end of a targeted page selection with an open
             # spanning buffer — flush so debug runs still write a payload.
             at_volume_end = not page_filter and i >= len(ordered)
@@ -387,6 +543,7 @@ def run_hadith_phase1(
                     buf=buf,
                     output_dir=output_dir,
                     force=bool(page_filter),
+                    extract_source_book=extract_source_book,
                 )
                 flushed += n_flush
                 errors += n_err
@@ -403,15 +560,28 @@ def run_hadith_phase1(
             )
     except AllKeysExhausted:
         if last_source is not None and not page_filter:
+            # Keep assembled-but-unflushed hadiths in pending_unify. Do not rewind
+            # progress when that stash exists — resume finishes unify first, then
+            # continues from last_locator without re-paying for those pages.
             state.set_hadith_buffer(
-                book_id, last_source, last_buf.to_dict() if last_buf else None
+                book_id,
+                last_source,
+                _dump_resume_buffer(last_buf, last_pending),
             )
+            if last_pending:
+                logger.warning(
+                    "phase1 saved %s pending unify hadith(s); first=%s",
+                    len(last_pending),
+                    last_pending[0].get("marker") or last_pending[0].get("locator"),
+                )
         state.finish_job(job_id, pause_reason="all_keys_exhausted")
         raise
     except ProviderServerError:
         if last_source is not None and not page_filter:
             state.set_hadith_buffer(
-                book_id, last_source, last_buf.to_dict() if last_buf else None
+                book_id,
+                last_source,
+                _dump_resume_buffer(last_buf, last_pending),
             )
         state.finish_job(job_id, pause_reason="provider_unavailable")
         raise
@@ -456,15 +626,43 @@ def run_phase1(
             volume=volume,
         )
 
-    if page:
-        raise ValueError("--page is only supported for hadith books")
-
-    ingest_book(book_id, state, settings, raw_dir=raw_dir, limit=limit)
-    pending = state.list_chunks(
-        book_id=book_id,
-        statuses=[ChunkStatus.PENDING, ChunkStatus.ERROR],
-        limit=limit,
-    )
+    page_filter = str(page).strip() if page else None
+    force = bool(page_filter)
+    if page_filter:
+        rows = []
+        remaining = limit
+        for path in spec.files:
+            units = prepare_units(spec.pipeline, parse_file(path), settings)
+            for unit in units:
+                if not locator_matches_page(unit.locator, page_filter, volume):
+                    continue
+                if remaining is not None and remaining <= 0:
+                    break
+                rows.append(
+                    {
+                        "id": chunk_id(book_id, unit.locator, unit.text),
+                        "book_id": book_id,
+                        "pipeline": spec.pipeline,
+                        "locator": unit.locator,
+                        "source_path": unit.source_path,
+                        "text": unit.text,
+                    }
+                )
+                if remaining is not None:
+                    remaining -= 1
+            if remaining is not None and remaining <= 0:
+                break
+        if not rows:
+            raise ValueError(f"no {spec.pipeline} unit matches --page {page_filter!r}")
+        state.upsert_chunks(rows)
+        pending = [c for r in rows if (c := state.get_chunk(r["id"]))]
+    else:
+        ingest_book(book_id, state, settings, raw_dir=raw_dir, limit=limit)
+        pending = state.list_chunks(
+            book_id=book_id,
+            statuses=[ChunkStatus.PENDING, ChunkStatus.ERROR],
+            limit=limit,
+        )
     job_id = state.record_job("phase1", book_id)
     processed = 0
     skipped = 0
@@ -486,6 +684,7 @@ def run_phase1(
                     ),
                     output_dir=OUTPUT_DIR / "phase1",
                     min_chars=settings.skip_min_chars,
+                    force=force,
                 )
             except StructuredOutputError as exc:
                 state.mark(

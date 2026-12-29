@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from config.paths import RAW_EPUBS_DIR
 from config.settings import Settings
 from src.agents.errors import AllKeysExhausted, RateLimited, StructuredOutputError
 from src.agents.gemini import GeminiAgent
@@ -20,11 +23,28 @@ from src.core.vector_engine import (
     pairs_above_threshold,
     section_nodes_for_chunk,
 )
-from src.extractors.chunkers import hadith_units, page_prefix_and_starts, split_hadith_page, strip_folklib_footnotes
+from src.extractors.chunkers import (
+    hadith_units,
+    is_editorial_page,
+    mizan_commentary_body,
+    next_page_continues,
+    page_prefix_and_starts,
+    split_hadith_page,
+    split_mizan_sections,
+    split_page_structure,
+    strip_folklib_footnotes,
+)
 from src.extractors.classification import attach_sections, page_headings, section_nodes
 from src.extractors.epub_parser import ParsedUnit, parse_epub, strip_html
-from src.extractors.quran_refs import match_quran_phrases, page_quran_refs, parse_footnote_ref
 from src.extractors.txt_parser import parse_txt
+from src.extractors.quran_refs import (
+    expand_mizan_locator,
+    match_quran,
+    match_quran_phrases,
+    page_quran_refs,
+    parse_footnote_ref,
+    resolve_tafsir_quran_refs,
+)
 from src.models import (
     HadithExtraction,
     HadithPageExtraction,
@@ -105,6 +125,153 @@ def test_txt_parser_splits_mizan_ayah_headers():
     assert "الحمد" in units[0].text
 
 
+def test_expand_mizan_locator_matches_hadith_cites_form():
+    assert expand_mizan_locator("سوره 1 - آیات 1-5") == [
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+    ]
+    assert expand_mizan_locator("سوره 2 - آیه 34") == ["2:34"]
+    assert expand_mizan_locator("سوره 1 - آیات 1-5 | بيان") == [
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+    ]
+
+
+def test_locator_matches_tafsir_ayah_ref():
+    from src.pipelines.runner import locator_matches_page
+
+    loc = "سوره 37 - آیات 71-113 | بيان"
+    assert locator_matches_page(loc, "37:88")
+    assert not locator_matches_page(loc, "37:70")
+    assert locator_matches_page(loc, "سوره 37 - آیات 71-113")
+    assert locator_matches_page(
+        "سوره 37 - آیات 71-113 | بيان 2", "71-113 | بيان 2"
+    )
+    assert not locator_matches_page(loc, "71-113 | بيان 2")
+
+
+def test_mizan_commentary_body_drops_mushaf_preamble():
+    text = "آيات 71 تا 113 سوره صافات\nو لقد ضل قبلهم اكثر الاولين (71)\nو لقد ارسلنا فيهم منذرين (72)\nفانظر كيف كان عاقبة المنذرين (73)\n\nاين آيات غرض سياق سابق را تعقيب نموده مى فرمايد گمراه شدند.\n\nبيان\nتفسير نوح"
+    body = mizan_commentary_body(text)
+    assert "آيات 71 تا" not in body
+    assert "تفسير نوح" in body
+    already = "بيان آيات ابراهيم\nفنظر نظرة فى النجوم"
+    assert mizan_commentary_body(already) == already
+
+
+def test_split_mizan_keeps_sabab_intro_but_drops_mushaf_reprint():
+    sabab = ParsedUnit(
+        locator="سوره 1 - آیات 1-5",
+        text="سبب ابتداء به بسم الله\n\nبيان\nتفسير البسملة\n\nبحث روايتى (ذيل)\nدر کتاب کافی از امام صادق",
+        source_path="tafsir/al-mizan.txt",
+    )
+    parts = split_mizan_sections(sabab)
+    assert [p.locator for p in parts] == [
+        "سوره 1 - آیات 1-5 | بيان",
+        "سوره 1 - آیات 1-5 | بحث روايتى",
+    ]
+    assert "سبب ابتداء" in parts[0].text
+    assert "تفسير البسملة" in parts[0].text
+    assert "کافی" in parts[1].text
+
+    dump = ParsedUnit(
+        locator="سوره 37 - آیات 71-113",
+        text=(
+            "آيات 71 تا 113 سوره صافات\n\n"
+            "و لقد ضل قبلهم اكثر الاولين (71)\n\n"
+            "و لقد ارسلنا فيهم منذرين (72)\n\n"
+            "فانظر كيف كان عاقبة المنذرين (73)\n\n"
+            "قبل از ايشان هم بيشتر اقوام گذشته گمراه شدند (71).\n\n"
+            "اين آيات غرض سياق سابق را تعقيب نموده مى فرمايد گمراه شدند.\n\n"
+            "بيان آيات مربوط به منزلت نوح\nتفسير نوح"
+        ),
+        source_path="tafsir/al-mizan.txt",
+    )
+    nuh = split_mizan_sections(dump)
+    assert nuh[0].locator.endswith("بيان")
+    assert not nuh[0].text.startswith("آيات 71")
+    assert "تفسير نوح" in nuh[0].text
+    assert "غرض سياق" in nuh[0].text
+
+
+def test_resolve_tafsir_quran_refs_clips_banner_and_cites_cross_sura():
+    locator = "سوره 37 - آیات 71-113 | بيان 2"
+    quotes = [
+        {"text": "فنظر نظرة في النجوم", "kind": "quran"},
+        {"text": "قلنا احمل فيها من كل زوجين اثنين", "kind": "quran"},
+    ]
+    preamble = (
+        "و لقد ضل قبلهم اكثر الاولين\n"
+        "و لقد ارسلنا فيهم منذرين\n\n"
+        "بيان\n"
+        "تفسير ابراهيم"
+    )
+    comments, cites = resolve_tafsir_quran_refs(locator, preamble, quotes)
+    assert "37:88" in comments
+    assert "37:71" not in comments
+    assert "37:72" not in comments
+    assert any(ref.startswith("11:") for ref in cites)
+    assert "37:88" not in cites
+
+
+def test_split_mizan_sections_cuts_riwayat_without_bahth_heading():
+    unit = ParsedUnit(
+        locator="سوره 37 - آیات 71-113",
+        text=(
+            "بيان آيات مربوط به ابراهيم\n"
+            "فنظر نظرة فى النجوم\n\n"
+            "رواياتى درباره مراد از قلب سليم\n"
+            "در تفسير قمى\n\n"
+            "حديثى از امام رضا كه مى فرمايد خدا را دو اراده است\n"
+            "براى خدا دو اراده و دو مشيت است"
+        ),
+        source_path="tafsir/al-mizan.txt",
+    )
+    parts = split_mizan_sections(unit)
+    assert [p.locator for p in parts] == [
+        "سوره 37 - آیات 71-113 | بيان",
+        "سوره 37 - آیات 71-113 | بحث روايتى",
+    ]
+    assert "فنظر" in parts[0].text
+    assert "قمى" in parts[1].text
+    assert "امام رضا" in parts[1].text
+    assert "رواياتى" not in parts[0].text
+
+
+def test_resolve_tafsir_quran_refs_picks_duplicate_ayah_in_walk_order():
+    locator = "سوره 37 - آیات 71-113 | بيان"
+    formula = "انه من عبادنا المؤمنين"
+    nuh, nuh_cites = resolve_tafsir_quran_refs(
+        locator,
+        "بيان نوح",
+        [
+            {"text": "سلام على نوح فى العالمين", "kind": "quran"},
+            {"text": formula, "kind": "quran"},
+        ],
+    )
+    assert "37:79" in nuh
+    assert "37:81" in nuh
+    assert "37:111" not in nuh
+    ibrahim, _ = resolve_tafsir_quran_refs(
+        "سوره 37 - آیات 71-113 | بيان 2",
+        "بيان ابراهيم",
+        [
+            {"text": "فنظر نظرة في النجوم", "kind": "quran"},
+            {"text": formula, "kind": "quran"},
+        ],
+    )
+    assert "37:88" in ibrahim
+    assert "37:111" in ibrahim
+    assert "37:81" not in ibrahim
+    assert nuh_cites == []
+
+
 def test_hadith_split_kafi_does_not_glue_bab_title():
     page = """كِتَابُ الْعَقْلِ وَ الْجَهْلِ
 
@@ -119,6 +286,76 @@ def test_hadith_split_kafi_does_not_glue_bab_title():
     assert "كِتَابُ الْعَقْلِ" not in pieces[0][1]
     assert "أَخْبَرَنَا" in pieces[0][1]
     assert "هَبَطَ جَبْرَئِيلُ" in pieces[1][1]
+
+
+def test_wasail_short_ids_are_not_swallowed_as_footnotes():
+    """`[٥١٥] ٦ ـ` is a narration. `\\d` matches those digits, so the note
+    stripper used to delete the line and the previous hadith stayed open.
+    """
+    page = (
+        "[٥١٥] ٦ ـ محمد بن الحسن بإسناده عن أبيه قال سألت أبا عبدالله عن البئر.\n"
+        "\n"
+        "[١] في نسخة « مع » ( منه قده ).\n"
+        "\n"
+        "[٥١٦] ٧ ـ وقد سبق حديث محمد بن القاسم عن أبي الحسن في البئر يتوضأ منها.\n"
+    )
+    clean = strip_folklib_footnotes(page)
+    assert "[٥١٥]" in clean
+    assert "محمد بن الحسن" in clean
+    assert "في نسخة" not in clean
+    assert "[١]" not in clean
+    assert len(split_hadith_page(clean)) == 2
+    flushed, buf = consume_page("جلد 1 - صفحه 200", page, [], None, None)
+    assert buf is None
+    assert [row["marker"] for row in flushed] == ["[٥١٥] ٦ ـ", "[٥١٦] ٧ ـ"]
+    assert "البئر" in flushed[0]["hadith"]
+
+
+def test_tahdhib_parenthesized_numbers_are_narrations():
+    """Tahdhib narrations are `(١) ١ ـ`. A chapter line `١ ـ باب` is not."""
+    page = (
+        "١ ـ باب الاحداث الموجبة للطهارة\n"
+        "\n"
+        "(١) ١ ـ ما أخبرني به الشيخ عن أحمد بن محمد عن الحسين بن سعيد قال سألت أبا عبدالله عن النوم.\n"
+        "\n"
+        "(٢) ٢ ـ وبهذا الاسناد عن الحسين بن سعيد عن حماد عن زرارة قال لا ينقض الوضوء إلا النوم.\n"
+        "\n"
+        "١٤٥٨ـ الكافي ج ١ ص ٤١\n"
+    )
+    pieces = split_hadith_page(page)
+    assert [token for token, _ in pieces] == ["(١) ١ ـ", "(٢) ٢ ـ"]
+    assert "أخبرني" in pieces[0][1]
+    assert "باب الاحداث" not in pieces[0][1]
+    assert "الكافي" not in pieces[1][1]
+
+
+def test_istibsar_eastern_numbers_split_and_citations_do_not():
+    """Istibsar narrations are `١ ـ أخبرني`. Chapter lines and Tahdhib
+    cross-references use the same digits and must stay out of the split.
+    """
+    page = (
+        "١ ـ باب مقدار الماء الذي لا ينجسه شئ\n"
+        "\n"
+        "١ ـ أخبرني الشيخ عن أحمد بن محمد عن الحسين بن سعيد قال سألت أبا عبدالله عن البئر.\n"
+        "\n"
+        "٢ ـ وبهذا الإسناد عن محمد بن أبي عمير عن معاوية بن عمار.\n"
+        "\n"
+        "[٥٤] ٥٥ ـ التهذيب ج ١ ص ٦٥\n"
+        "\n"
+        "[٤٠٦] ٤٠٧ ـ [٤٠٦] ٤٠٧ ـ أخرجه المؤلف في التهذيب ج ١ ص ٤٠.\n"
+        "\n"
+        "[٥٢٦] ٥٢٧ ـ [٥٢٦] ٥٢٧ ـ ٥٢٨ ـ ٥٢٩ ـ ٥٣٠\n"
+        "\n"
+        "ـ التهذيب ج ١ ص ٥٠.\n"
+        "\n"
+        "١ ـ الكافي ٢ : ٤٦٤\n"
+    )
+    pieces = split_hadith_page(page)
+    assert [token for token, _ in pieces] == ["١ ـ", "٢ ـ"]
+    assert "أخبرني الشيخ" in pieces[0][1]
+    assert "التهذيب" not in pieces[0][1]
+    assert "معاوية" in pieces[1][1]
+    assert "باب مقدار" not in pieces[0][1]
 
 
 def test_hadith_split_wasail_bracket_headers():
@@ -265,6 +502,22 @@ def test_collect_google_keys_keeps_three_unique_secrets():
     assert keys == ["alpha", "beta", "gamma", "delta"]
 
 
+def test_collect_google_keys_accepts_gemini_prefix_and_merges_indexes():
+    from config.settings import collect_google_keys
+
+    keys = collect_google_keys(
+        {
+            "GOOGLE_API_KEY": "a0",
+            "GOOGLE_API_KEY1": "a1",
+            "GEMINI_API_KEY10": "g10",
+            "GEMINI_API_KEY11": "g11",
+            "GOOGLE_API_KEY10": "g10-override",
+            "GEMINI_API_KEY_12": "g12",
+        }
+    )
+    assert keys == ["a0", "a1", "g10-override", "g11", "g12"]
+
+
 def test_round_robin_cycles_every_configured_key(state: StateManager):
     pool = KeyPool(state, keys=["a", "b", "c"])
     order = [pool.acquire().secret for _ in range(6)]
@@ -276,23 +529,19 @@ def test_round_robin_cycles_every_configured_key(state: StateManager):
     assert "a" not in skipped
 
 
-def test_classify_per_day_429_is_daily_quota():
+def test_classify_429_is_rate_limited_with_retry():
     from src.agents.gemini import classify_provider_error
 
     kind, ms = classify_provider_error(
         Exception(
             "429 RESOURCE_EXHAUSTED. You exceeded your current quota. "
-            "Quota exceeded for metric: generate_content_free_tier_requests, "
             "quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier. "
-            "Please retry in 3.295465684s. retryDelay': '3s'"
+            "Please retry in 48.0998069s. retryDelay': '48s'"
         )
     )
-    assert kind == FailureKind.QUOTA_EXHAUSTED
-    assert ms is None
-
-
-def test_classify_rpm_429_uses_retry_delay():
-    from src.agents.gemini import classify_provider_error
+    assert kind == FailureKind.RATE_LIMITED
+    assert ms is not None
+    assert 48_000 <= ms <= 50_000
 
     kind, ms = classify_provider_error(
         Exception(
@@ -303,6 +552,76 @@ def test_classify_rpm_429_uses_retry_delay():
     assert kind == FailureKind.RATE_LIMITED
     assert ms is not None
     assert 12_000 <= ms <= 14_000
+
+
+def test_rate_limit_escalates_to_daily_lock_after_more_than_three_strikes(state: StateManager):
+    pool = KeyPool(state, keys=["k"])
+    key = pool.acquire()
+    for expected in (1, 2, 3):
+        pool.report_failure(key, FailureKind.RATE_LIMITED, 1_000)
+        row = state.get_cooldown(key.id)
+        assert row is not None
+        assert row["reason"] == FailureKind.RATE_LIMITED.value
+        assert int(row["strikes"]) == expected
+        # Simulate short cooldown expiry + a successful call (strikes must survive).
+        pool.report_success(key)
+        again = pool.acquire()
+        assert again.secret == "k"
+    pool.report_failure(key, FailureKind.RATE_LIMITED, 1_000)
+    row = state.get_cooldown(key.id)
+    assert row is not None
+    assert row["reason"] == FailureKind.QUOTA_EXHAUSTED.value
+    assert int(row["strikes"]) == 4
+
+
+def test_classify_401_with_generate_content_is_auth_not_rate():
+    """Regression: 'rate' inside GenerateContent must not win over 401/403."""
+    from src.agents.gemini import classify_provider_error
+
+    class Exc(Exception):
+        status_code = 401
+
+    kind, _ = classify_provider_error(
+        Exc(
+            "401 UNAUTHENTICATED. The bound service account is deleted. "
+            "method: GenerativeService.GenerateContent"
+        )
+    )
+    assert kind == FailureKind.AUTH_INVALID
+
+    class Forbidden(Exception):
+        status_code = 403
+
+    kind, _ = classify_provider_error(
+        Forbidden(
+            "403 PERMISSION_DENIED. Your project has been denied access. "
+            "GenerateContent"
+        )
+    )
+    assert kind == FailureKind.AUTH_INVALID
+
+
+def test_classify_dns_connect_error_is_timeout():
+    from src.agents.gemini import classify_provider_error
+
+    kind, ms = classify_provider_error(Exception("[Errno 11001] getaddrinfo failed"))
+    assert kind == FailureKind.TIMEOUT
+    assert ms == 5_000
+
+    kind, ms = classify_provider_error(Exception("ConnectError: failed to resolve host"))
+    assert kind == FailureKind.TIMEOUT
+
+    kind, ms = classify_provider_error(
+        Exception("Server disconnected without sending a response.")
+    )
+    assert kind == FailureKind.TIMEOUT
+    assert ms == 5_000
+
+    kind, ms = classify_provider_error(
+        Exception("[WinError 10013] An attempt was made to access a socket in a way "
+                  "forbidden by its access permissions")
+    )
+    assert kind == FailureKind.TIMEOUT
 
 
 def test_classify_retired_model_404_is_server_error():
@@ -343,15 +662,19 @@ def test_quota_unlocks_after_pacific_midnight(state: StateManager, monkeypatch):
     pool = KeyPool(state, keys=["k"])
     key = pool.acquire()
     today_mid = 1_800_000_000_000
-    lock = today_mid - 3_600_000
-    retry = lock + 86_400_000
     now = today_mid + 60_000
-    state.set_cooldown(key.id, FailureKind.QUOTA_EXHAUSTED.value, 3, retry)
+    # Locked for yesterday's Pacific day — must unlock after midnight.
+    state.set_cooldown(
+        key.id,
+        FailureKind.QUOTA_EXHAUSTED.value,
+        3,
+        today_mid + 86_400_000,
+        exhausted_day="2020-01-01",
+    )
     monkeypatch.setattr("src.agents.key_pool.time.time", lambda: now / 1000.0)
-    monkeypatch.setattr("src.agents.key_pool.pacific_day_start_ms", lambda _now: today_mid)
     monkeypatch.setattr(
-        "src.agents.key_pool.next_pacific_midnight_ms",
-        lambda _now: today_mid + 86_400_000,
+        "src.agents.key_pool.pacific_calendar_date",
+        lambda _now=None: date(2026, 9, 15),
     )
     again = pool.acquire()
     assert again.secret == "k"
@@ -366,18 +689,36 @@ def test_quota_stays_locked_same_pacific_day(state: StateManager, monkeypatch):
     pool = KeyPool(state, keys=["k"])
     key = pool.acquire()
     today_mid = 1_800_000_000_000
-    lock = today_mid + 3_600_000
-    retry = lock + 86_400_000
-    now = lock + 5_000
-    state.set_cooldown(key.id, FailureKind.QUOTA_EXHAUSTED.value, 1, retry)
+    now = today_mid + 3_600_000
+    state.set_cooldown(
+        key.id,
+        FailureKind.QUOTA_EXHAUSTED.value,
+        4,
+        today_mid + 86_400_000,
+        exhausted_day="2026-09-15",
+    )
     monkeypatch.setattr("src.agents.key_pool.time.time", lambda: now / 1000.0)
-    monkeypatch.setattr("src.agents.key_pool.pacific_day_start_ms", lambda _now: today_mid)
     monkeypatch.setattr(
-        "src.agents.key_pool.next_pacific_midnight_ms",
-        lambda _now: today_mid + 86_400_000,
+        "src.agents.key_pool.pacific_calendar_date",
+        lambda _now=None: date(2026, 9, 15),
     )
     with pytest.raises(AllKeysExhausted, match="free tier"):
         pool.acquire()
+
+
+def test_legacy_quota_without_exhausted_day_unlocks(state: StateManager):
+    pool = KeyPool(state, keys=["k"])
+    key = pool.acquire()
+    # Stale report re-lock: retry_at=tonight, no exhausted_day → treat unlocked.
+    state.set_cooldown(
+        key.id,
+        FailureKind.QUOTA_EXHAUSTED.value,
+        10,
+        int(time.time() * 1000) + 86_400_000,
+    )
+    again = KeyPool(state, keys=["k"]).acquire()
+    assert again.secret == "k"
+    assert state.get_cooldown(key.id) is None
 
 
 def test_server_error_strikes_reset_after_cooldown_expires(state: StateManager):
@@ -413,10 +754,16 @@ def test_gemini_waits_20s_between_calls(state: StateManager, monkeypatch: pytest
     def fake_generate(**_kwargs):
         return "ok"
 
+    settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        gemini_min_interval_ms=20_000,
+        gemini_max_attempts=1,
+    )
     agent = GeminiAgent(
         state,
-        settings=Settings(gemini_min_interval_ms=20_000, gemini_max_attempts=1),
-        key_pool=KeyPool(state, keys=["k"]),
+        settings=settings,
+        key_pool=KeyPool(state, settings, keys=["k"]),
         generate_fn=fake_generate,
     )
     assert agent.complete("a") == "ok"
@@ -432,10 +779,16 @@ def test_gemini_min_interval_actually_sleeps(state: StateManager):
     def fake_generate(**_kwargs):
         return "ok"
 
+    settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        gemini_min_interval_ms=400,
+        gemini_max_attempts=1,
+    )
     agent = GeminiAgent(
         state,
-        settings=Settings(gemini_min_interval_ms=400, gemini_max_attempts=1),
-        key_pool=KeyPool(state, keys=["k"]),
+        settings=settings,
+        key_pool=KeyPool(state, settings, keys=["k"]),
         generate_fn=fake_generate,
     )
     t0 = time_mod.monotonic()
@@ -445,43 +798,46 @@ def test_gemini_min_interval_actually_sleeps(state: StateManager):
     assert elapsed >= 0.35
 
 
-def test_gemini_503_falls_back_to_next_model(state: StateManager, monkeypatch: pytest.MonkeyPatch):
-    slept: list[float] = []
-    monkeypatch.setattr("src.agents.gemini.time.sleep", lambda s: slept.append(s))
+def test_gemini_503_skips_to_next_key(state: StateManager, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("src.agents.gemini.time.sleep", lambda s: None)
     seen: list[tuple[str, str]] = []
 
     def fake_generate(*, key, prompt, system, model, schema):
         seen.append((key.secret, model))
-        if model == "hot-model":
+        if key.secret == "a":
             raise RuntimeError("503 UNAVAILABLE. high demand")
         return "ok"
 
+    settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        gemini_min_interval_ms=0,
+        gemini_max_attempts=3,
+        gemini_models=["gemini-3.6-flash"],
+        key_cooldown_base_ms=1_000,
+    )
     agent = GeminiAgent(
         state,
-        settings=Settings(
-            gemini_min_interval_ms=20_000,
-            gemini_max_attempts=3,
-            gemini_models=["hot-model", "cool-model"],
-            gemini_model="hot-model",
-        ),
-        key_pool=KeyPool(state, keys=["a", "b"]),
+        settings=settings,
+        key_pool=KeyPool(state, settings, keys=["a", "b"]),
         generate_fn=fake_generate,
     )
     assert agent.complete("x") == "ok"
-    assert seen == [("a", "hot-model"), ("a", "cool-model")]
-    assert slept == [5.0]
-    assert state.get_cooldown(key_id_for("a", 0)) is None
+    assert seen == [("a", "gemini-3.6-flash"), ("b", "gemini-3.6-flash")]
+    row = state.get_cooldown(key_id_for("a", 0))
+    assert row is not None
+    assert row["reason"] == FailureKind.SERVER_ERROR.value
 
 
-def test_gemini_503_retries_same_model_when_alone(
+def test_gemini_503_retries_same_key_when_it_is_the_only_one(
     state: StateManager, monkeypatch: pytest.MonkeyPatch
 ):
-    slept: list[float] = []
-    monkeypatch.setattr("src.agents.gemini.time.sleep", lambda s: slept.append(s))
+    monkeypatch.setattr("src.agents.gemini.time.sleep", lambda s: None)
+    monkeypatch.setattr("src.agents.key_pool.time.sleep", lambda s: None)
     seen: list[str] = []
 
     def fake_generate(*, key, prompt, system, model, schema):
-        seen.append(model)
+        seen.append(key.secret)
         if len(seen) == 1:
             raise RuntimeError("503 UNAVAILABLE. high demand")
         return "ok"
@@ -492,13 +848,23 @@ def test_gemini_503_retries_same_model_when_alone(
             gemini_min_interval_ms=0,
             gemini_max_attempts=3,
             gemini_models=["gemini-3.6-flash"],
+            key_cooldown_base_ms=50,
+            key_acquire_wait_max_ms=2_000,
         ),
-        key_pool=KeyPool(state, keys=["k"]),
+        key_pool=KeyPool(
+            state,
+            settings=Settings(
+                gemini_min_interval_ms=0,
+                key_cooldown_base_ms=50,
+                key_acquire_wait_max_ms=2_000,
+                google_api_keys=["k"],
+            ),
+            keys=["k"],
+        ),
         generate_fn=fake_generate,
     )
     assert agent.complete("x") == "ok"
-    assert seen == ["gemini-3.6-flash", "gemini-3.6-flash"]
-    assert slept == [5.0]
+    assert seen == ["k", "k"]
 
 
 def test_gemini_404_retired_model_falls_back(state: StateManager):
@@ -654,10 +1020,27 @@ def test_pydantic_tafsir_and_history_schemas():
     tafsir = TafsirExtraction.model_validate(
         {
             "ayah_anchor": "سوره 1 - آیات 1-5",
-            "core_concepts": ["الحمد"],
-            "referenced_hadith": "",
-            "summary_fa": "خط یک\nخط دو",
-            "tafsir_chunk": "متن تفسیر",
+            "mentions": [
+                {
+                    "text": "البسملة",
+                    "type": "concept",
+                    "salience": 0.9,
+                    "evidence": "بسم الله",
+                }
+            ],
+            "cited_hadiths": [
+                {
+                    "source_work": "الكافي",
+                    "speaker": "الإمام الصادق",
+                    "span": "عبادت سه جور است",
+                    "text_ar": "العبادة ثلاثة",
+                    "text_fa": "عبادت سه گونه است",
+                    "text_en": "Worship is of three kinds",
+                }
+            ],
+            "tafsir_ar": "يبدأ الكتاب باسم الله.",
+            "tafsir_fa": "کتاب به نام خدا آغاز می‌شود.",
+            "tafsir_en": "The book opens in the name of God.",
         }
     )
     history = HistoryExtraction.model_validate(
@@ -673,6 +1056,19 @@ def test_pydantic_tafsir_and_history_schemas():
         }
     )
     assert tafsir.ayah_anchor.startswith("سوره")
+    assert tafsir.cited_hadiths[0].text_ar.startswith("العبادة")
+    assert tafsir.tafsir_fa.startswith("کتاب")
+    assert "tafsir_chunk" not in TafsirExtraction.model_fields
+    assert "summary_en" not in TafsirExtraction.model_fields
+    assert list(TafsirExtraction.model_fields) == [
+        "ayah_anchor",
+        "mentions",
+        "quotes",
+        "cited_hadiths",
+        "tafsir_ar",
+        "tafsir_fa",
+        "tafsir_en",
+    ]
     assert history.events[0].event_title
 
 
@@ -787,12 +1183,19 @@ def test_book_classification_is_inherited_by_every_page():
     ]
     tagged = attach_sections(pages)
     assert tagged[0].kitab == ""
-    assert tagged[1].kitab == "كِتَابُ الْعَقْلِ وَ الْجَهْلِ"
+    # Headings on a page apply to starts on that page, not to the unit stamp.
+    # The unit carries the section in force at the *start* of the page.
+    assert tagged[1].kitab == ""
     # A heading governs every later page until the next one, so hadith 2
     # inherits it without the heading being reprinted.
     assert tagged[2].kitab == "كِتَابُ الْعَقْلِ وَ الْجَهْلِ"
-    # Wrapped title reassembled from the line the typesetter split it onto.
-    assert tagged[3].bab == "بَابُ طِينَةِ الْمُؤْمِنِ وَ الْكَافِرِ"
+    assert tagged[3].kitab == "كِتَابُ الْعَقْلِ وَ الْجَهْلِ"
+    assert tagged[3].bab == ""
+    from src.extractors.chunkers import split_page_structure
+
+    _lead, starts = split_page_structure(pages[3].text, tagged[3].kitab, tagged[3].bab)
+    assert starts
+    assert "طِينَةِ" in starts[0][3]
 
 
 def test_prose_beginning_with_kitab_is_not_a_heading():
@@ -1078,6 +1481,188 @@ def test_hadith_prompt_asks_for_mentions_not_nodes():
     assert "WHAT IS ASSERTED" in text
     extra = hadith_system_extra("3 - متن\n\n4 - متن آخر طويل بما يكفي للعد.")
     assert "SEPARATE claim" in extra
+
+
+def test_tafsir_prompt_is_a_mention_contract_not_an_echo():
+    text = system_prompt("tafsir")
+    assert "WHAT A MENTION IS" in text
+    assert "KEEP vs STRIP" in text
+    assert "cited_hadiths" in text
+    assert "tafsir_chunk" not in text
+    assert "tafsir_ar" in text
+    assert "tafsir_fa" in text
+    assert "text_ar" in text
+    assert "THREE LANGUAGES" in text
+    assert "علامه / مؤلف" in text
+    assert list(TafsirExtraction.model_fields)[1] == "mentions"
+
+
+def test_process_unit_tafsir_persists_source_not_model_echo(
+    tmp_path: Path, state: StateManager
+):
+    source = "بيان\nآغاز به نام خدا الرحمن الرحيم بما يكفي من الحروف للتجاوز."
+
+    def fake_generate(*, key, prompt, system, model, schema):
+        assert schema is TafsirExtraction
+        return json.dumps(
+            {
+                "ayah_anchor": "سوره 1 - آیات 1-5",
+                "mentions": [
+                    {
+                        "text": "البسملة",
+                        "type": "concept",
+                        "salience": 0.9,
+                        "evidence": "الرحمن الرحيم",
+                    }
+                ],
+                "quotes": [{"text": "بسم الله الرحمن الرحيم", "kind": "quran"}],
+                "tafsir_ar": "يبدأ باسم الله.",
+                "tafsir_fa": "به نام خدا آغاز می‌شود.",
+                "tafsir_en": "Opens in the name of God.",
+            },
+            ensure_ascii=False,
+        )
+
+    agent = GeminiAgent(
+        state,
+        settings=Settings(gemini_min_interval_ms=0),
+        key_pool=KeyPool(state, keys=["test-key"]),
+        generate_fn=fake_generate,
+    )
+    unit = ParsedUnit(
+        "سوره 1 - آیات 1-5 | بيان",
+        source,
+        str(tmp_path / "al-mizan.txt"),
+    )
+    status = process_unit(
+        agent,
+        state,
+        book_id="al-mizan",
+        pipeline="tafsir",
+        unit=unit,
+        output_dir=tmp_path / "phase1",
+        min_chars=10,
+    )
+    assert status == ChunkStatus.PROCESSED_PHASE1
+    written = tmp_path / "phase1" / "al-mizan" / phase1_filename(
+        unit.source_path, unit.locator, "x"
+    )
+    data = json.loads(written.read_text(encoding="utf-8"))
+    assert data["tafsir_chunk"] == source
+    assert "1:1" in data["quran_refs"]
+    assert data["quran_refs"] != ["1:1", "1:2", "1:3", "1:4", "1:5"]
+    assert data["mentions"][0]["text"] == "البسملة"
+
+
+def test_tafsir_finalize_uses_source_text_and_matches_quoted_ayahs():
+    from src.pipelines.tafsir import finalize_payload
+
+    unit = ParsedUnit(
+        locator="سوره 1 - آیات 1-5 | بيان",
+        text="بيان\nآغاز به نام خدا. بسم الله الرحمن الرحيم",
+        source_path="tafsir/al-mizan.txt",
+    )
+    out = finalize_payload(
+        unit,
+        {
+            "ayah_anchor": "سوره 1 - آیات 1-5",
+            "mentions": [
+                {
+                    "text": "البسملة",
+                    "type": "concept",
+                    "salience": 0.9,
+                    "evidence": "بسم الله الرحمن الرحيم",
+                },
+                {
+                    "text": "كربلاء",
+                    "type": "place",
+                    "salience": 0.8,
+                    "evidence": "ليس في الوحدة",
+                },
+            ],
+            "quotes": [{"text": "بسم الله الرحمن الرحيم", "kind": "quran"}],
+            "summary_en": "The book opens in God's name.",
+        },
+    )
+    assert out["tafsir_chunk"] == unit.text
+    assert out["ayah_anchor"] == "سوره 1 - آیات 1-5"
+    assert out["quran_refs"] == ["1:1"]
+    assert "1:2" not in out["quran_refs"]
+    labels = {m["text"] for m in out["mentions"]}
+    assert "البسملة" in labels
+    assert "كربلاء" not in labels
+
+
+def test_tafsir_grounding_allows_arabic_label_on_persian_span():
+    from src.pipelines.grounding import ground_mentions
+
+    unit = "در داستان غزوه بدر سخن مى گويد"
+    kept, rejected = ground_mentions(
+        [
+            {
+                "text": "بدر",
+                "type": "event",
+                "salience": 0.8,
+                "evidence": "غزوه بدر",
+            }
+        ],
+        unit,
+        cut_isnad=False,
+    )
+    assert [m["text"] for m in kept] == ["بدر"]
+    assert rejected == []
+
+
+def test_tafsir_export_comments_on_sura_ayah(tmp_path: Path, state: StateManager):
+    from src.core.neo4j_export import export_neo4j
+    from src.pipelines.llm_processor import chunk_id
+
+    locator = "سوره 1 - آیات 1-5 | بيان"
+    text = "بيان\nتفسير البسملة"
+    cid = chunk_id("al-mizan", locator, text)
+    state.upsert_chunks(
+        [
+            {
+                "id": cid,
+                "book_id": "al-mizan",
+                "pipeline": "tafsir",
+                "locator": locator,
+                "source_path": "tafsir/al-mizan.txt",
+                "text": text,
+            }
+        ]
+    )
+    state.mark(
+        cid,
+        ChunkStatus.PROCESSED_PHASE1,
+        payload={
+            "ayah_anchor": "سوره 1 - آیات 1-5",
+            "quran_refs": ["1:1"],
+            "quran_cites": ["11:40"],
+            "mentions": [],
+            "cited_hadiths": [
+                {
+                    "source_work": "الكافي",
+                    "speaker": "الإمام الصادق",
+                    "span": "عبادت سه جور است",
+                }
+            ],
+            "tafsir_chunk": text,
+        },
+    )
+    dest = export_neo4j(state, dest=tmp_path / "neo4j")
+    edges = [
+        json.loads(line)
+        for line in (dest / "edges.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    comments = {e["end"] for e in edges if e["type"] == "COMMENTS_ON"}
+    cites = {e["end"] for e in edges if e["type"] == "CITES"}
+    assert comments == {"ayah:1:1"}
+    assert cites == {"ayah:11:40"}
+    assert any(
+        e["type"] == "CITES_WORK" and e["end"] == "work:الكافي" for e in edges
+    )
 
 
 def test_schema_forbids_the_model_from_inventing_an_ayah_node():
@@ -1734,6 +2319,76 @@ def test_accumulator_merges_cross_page_hadiths_and_holds_buffer(state: StateMana
     assert [r["marker"] for r in flushed3] == ["3-"]
     assert buf is None
     assert "تتمة الثالث" in flushed3[0]["hadith"]
+
+
+def test_kafi_vol2_672_675_clips_bab_and_colophon():
+    """Real Folklib pages: last numbered start must not swallow the next باب
+    or تم كتاب العشرة / Tabataba'i page 675.
+    """
+    import re
+
+    path = RAW_EPUBS_DIR / "hadith" / "al-kafi-2.txt"
+    if not path.exists():
+        pytest.skip("al-kafi-2.txt is not in the checkout")
+    raw_units = parse_txt(path)
+    by_loc = {u.locator: u for u in raw_units}
+    page675 = by_loc["جلد 2 - صفحه 675"].text
+    assert is_editorial_page(strip_folklib_footnotes(page675))
+    assert next_page_continues(page675) is False
+
+    units = [u for u in hadith_units(raw_units) if re.search(r"صفحه 67[2-5]\s*$", u.locator)]
+    assert [u.locator for u in units] == [
+        "جلد 2 - صفحه 672",
+        "جلد 2 - صفحه 673",
+        "جلد 2 - صفحه 674",
+    ]
+
+    flushed: list[dict] = []
+    buf = None
+    for i, unit in enumerate(units):
+        nxt = units[i + 1].text if i + 1 < len(units) else page675
+        complete, buf = consume_page(
+            unit.locator,
+            unit.text,
+            [],
+            buf,
+            nxt,
+            unit.quran_refs,
+            (unit.kitab, unit.bab),
+        )
+        flushed.extend(complete)
+    if buf:
+        flushed.append(buf.assemble())
+
+    nine = next(
+        h
+        for h in flushed
+        if h["marker"].replace(" ", "") == "9-" and "673" in h["locator"]
+    )
+    assert "إِحْرَاق" not in nine["hadith"]
+    assert "بَابُ" not in nine["hadith"]
+    assert "إِحْرَاق" not in nine["bab"]
+
+    one = next(h for h in flushed if "الْقَرَاطِيسِ تَجْتَمِعُ" in h["hadith"])
+    assert one["page_start"] == "جلد 2 - صفحه 673"
+    assert one["page_end"] == "جلد 2 - صفحه 674"
+    assert "إِحْرَاق" in one["bab"]
+
+    five = next(h for h in flushed if "اغْسِلْهَا" in h["hadith"])
+    assert "تَمَّ" not in five["hadith"] and "تم كتاب" not in five["hadith"]
+    assert "شكر" not in five["hadith"]
+    assert "الطباطبائي" not in five["hadith"]
+    assert "675" not in five["page_end"]
+    assert "اغْسِلْهَا" in five["hadith"]
+
+    three = next(h for h in flushed if "لَا تَكْتُبْ" in h["hadith"] and "بِسْمِ" in h["hadith"])
+    assert set(three.get("quran_refs") or []) <= {"1:1"}
+
+
+def test_basmala_alone_is_fatiha_not_every_sura_opener():
+    refs = match_quran("لَا تَكْتُبْ بِسْمِ اللَّهِ الرَّحْمنِ الرَّحِيمِ لِفُلَانٍ")
+    assert "2:1" not in refs
+    assert "3:1" not in refs
 
 
 def test_unify_only_when_multipage(state: StateManager):

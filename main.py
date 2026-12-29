@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import date
 from pathlib import Path
 
 import typer
 
 from config.paths import OUTPUT_DIR
-from config.settings import get_settings
+from config.settings import apply_llm_provider, get_settings
 from src.agents.embeddings import EmbeddingAgent
 from src.agents.errors import AllKeysExhausted, ProviderServerError
 from src.agents.gemini import GeminiAgent
@@ -30,7 +31,9 @@ from src.pipelines.proposals import (
     scan_output_dir,
 )
 from src.pipelines.reset import reset_catalog_book
+from src.pipelines.phase1_report import Phase1DayReport
 from src.pipelines.runner import run_phase1
+from src.pipelines.tafsir_reformation import run_tafsir_reformation
 from src.state_manager import StateManager
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -38,18 +41,41 @@ app = typer.Typer(no_args_is_help=True, add_completion=False)
 
 def _setup_logging() -> None:
     settings = get_settings()
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        encoding="utf-8",
+        errors="replace",
+        force=True,
     )
 
 
-def _stack() -> tuple[StateManager, GeminiAgent, EmbeddingAgent]:
+def _stack(day_report: Phase1DayReport | None = None) -> tuple[StateManager, GeminiAgent, EmbeddingAgent]:
     settings = get_settings()
     state = StateManager(settings.state_db)
-    gemini = GeminiAgent(state, settings)
+    gemini = GeminiAgent(state, settings, day_report=day_report)
     embeddings = EmbeddingAgent(settings, state)
     return state, gemini, embeddings
+
+
+def _day_report(kind: str = "phase1") -> Phase1DayReport:
+    settings = get_settings()
+    model = (
+        settings.groq_model
+        if settings.llm_provider == "groq"
+        else settings.gemini_model
+    )
+    day = date.today() if kind == "tafsir-reformation" else None
+    return Phase1DayReport(
+        day=day,
+        provider=settings.llm_provider,
+        model=model,
+        kind=kind,
+    )
 
 
 @app.command("run-phase1")
@@ -64,9 +90,10 @@ def phase1(
         None,
         "--page",
         help=(
-            "Only process this print page (debug). "
-            "Bare number like 30, or locator fragment like 'جلد 1 - صفحه 30'. "
-            "Does not advance resume progress."
+            "Only process this print page or ayah (debug). "
+            "Hadith: bare number like 30, or 'جلد 1 - صفحه 30'. "
+            "Tafsir: '37:88' or a locator fragment like "
+            "'سوره 37 - آیات 71-113'. Does not advance resume progress."
         ),
     ),
     volume: str | None = typer.Option(
@@ -74,10 +101,25 @@ def phase1(
         "--volume",
         help="With --page, restrict to جلد N (e.g. --volume 1)",
     ),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM backend for this command: gemini or groq (overrides LLM_PROVIDER)",
+    ),
 ) -> None:
-    """Parse a book and run Gemini structured extraction."""
+    """Parse a book and run structured extraction."""
     _setup_logging()
-    state, gemini, _ = _stack()
+    apply_llm_provider(provider)
+    report = _day_report()
+    typer.echo(
+        f"phase1 day report (live, Pacific free-tier day {report.day.isoformat()}): "
+        f"{report.md_path}"
+    )
+    state, gemini, _ = _stack(day_report=report)
+    report.bind_key_pool(gemini.pool)
+    # Do not overnight-lock from report totals at startup — that re-locked every
+    # key on the new Pacific day using yesterday's 429 counts. Live escalation
+    # in GeminiAgent still locks after >3 429s *today*.
     try:
         stats = run_phase1(book, state, gemini, limit=limit, page=page, volume=volume)
     except FileNotFoundError as exc:
@@ -91,13 +133,90 @@ def phase1(
         raise typer.Exit(code=2) from exc
     except ProviderServerError as exc:
         typer.echo(
-            "Gemini temporarily unavailable (503/5xx). "
+            "LLM provider temporarily unavailable (503/5xx). "
             "Progress saved — re-run the same command later.\n"
             f"{exc}",
             err=True,
         )
         raise typer.Exit(code=2) from exc
     finally:
+        path = report.flush()
+        typer.echo(f"phase1 day report saved: {path}")
+        state.close()
+    typer.echo(stats)
+
+
+@app.command("tafsir-reformation")
+def tafsir_reformation(
+    book: str = typer.Option(..., "--book", help="Catalog id, e.g. al-mizan"),
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        help="Max translation windows this run (pause/resume; not whole books)",
+    ),
+    page: str | None = typer.Option(
+        None,
+        "--page",
+        help=(
+            "Only this ayah or locator fragment (debug). "
+            "'37:88' or 'سوره 37 - آیات 71-113'."
+        ),
+    ),
+    volume: str | None = typer.Option(
+        None,
+        "--volume",
+        help="With --page, restrict to جلد N",
+    ),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM backend for this command: gemini or groq (overrides LLM_PROVIDER)",
+    ),
+) -> None:
+    """Translate stored tafsir units into the missing languages. Not Phase 1."""
+    _setup_logging()
+    apply_llm_provider(provider)
+    report = _day_report("tafsir-reformation")
+    typer.echo(
+        f"tafsir-reformation day report (live, local day {report.day.isoformat()}): "
+        f"{report.md_path}"
+    )
+    state, gemini, _ = _stack(day_report=report)
+    report.bind_key_pool(gemini.pool)
+    gemini.groq_reasoning_effort = "none"
+    gemini.groq_temperature = 0.2
+    gemini.groq_max_completion_tokens = 1000
+    try:
+        stats = run_tafsir_reformation(
+            book,
+            gemini,
+            limit=limit,
+            page=page,
+            volume=volume,
+        )
+    except FileNotFoundError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    except KeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    except AllKeysExhausted as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except ProviderServerError as exc:
+        typer.echo(
+            "LLM provider temporarily unavailable (503/5xx). "
+            "Progress saved — re-run the same command later.\n"
+            f"{exc}",
+            err=True,
+        )
+        raise typer.Exit(code=2) from exc
+    finally:
+        path = report.flush()
+        typer.echo(f"tafsir-reformation day report saved: {path}")
         state.close()
     typer.echo(stats)
 
@@ -105,9 +224,15 @@ def phase1(
 @app.command("run-phase2")
 def phase2(
     book: str = typer.Option(..., "--book"),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM backend for this command: gemini or groq (overrides LLM_PROVIDER)",
+    ),
 ) -> None:
     """Embed, canonicalise duplicates, and classify SUPPORTS/CONTRADICTS/EXCEPTS."""
     _setup_logging()
+    apply_llm_provider(provider)
     state, gemini, embeddings = _stack()
     try:
         stats = run_phase2(book, state, gemini, embeddings)
@@ -116,7 +241,7 @@ def phase2(
         raise typer.Exit(code=2) from exc
     except ProviderServerError as exc:
         typer.echo(
-            "Gemini temporarily unavailable (503/5xx). "
+            "LLM provider temporarily unavailable (503/5xx). "
             "Progress saved — re-run the same command later.\n"
             f"{exc}",
             err=True,
@@ -147,8 +272,11 @@ def status(
     state = StateManager(settings.state_db)
     typer.echo(state.counts(book))
     typer.echo(
+        f"provider={settings.llm_provider} "
         f"gemini_keys={len(settings.google_api_keys)} "
-        f"models={','.join(settings.gemini_models)}"
+        f"groq_keys={len(settings.groq_api_keys)} "
+        f"models={','.join(settings.gemini_models)} "
+        f"groq_model={settings.groq_model}"
     )
     typer.echo(f"embed_model={settings.embedding_model}")
     typer.echo(f"raw_data={settings.raw_data_dir}")
@@ -252,6 +380,11 @@ def adjudicate_cmd(
     apply: bool = typer.Option(False, "--apply", help="Write accepted verdicts to the catalog"),
     limit: int | None = typer.Option(None, "--limit", help="Max orphans to ask about"),
     ask: bool = typer.Option(True, "--ask/--no-ask", help="Call Gemini for uncached orphans"),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM backend for this command: gemini or groq (overrides LLM_PROVIDER)",
+    ),
 ) -> None:
     """Layer 4: judge the labels no catalog or morphology could resolve.
 
@@ -260,6 +393,7 @@ def adjudicate_cmd(
     and replay the cache without spending anything.
     """
     _setup_logging()
+    apply_llm_provider(provider)
     from src.pipelines import adjudicate as adj
 
     orphans = adj.find_orphans()
@@ -287,6 +421,11 @@ def enrich_aliases(
     apply: bool = typer.Option(False, "--apply", help="Write config/derived_aliases.yaml"),
     limit: int | None = typer.Option(None, "--limit", help="Max concepts to ask about"),
     ask: bool = typer.Option(False, "--ask/--no-ask", help="Call Gemini for uncached concepts"),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="LLM backend for this command: gemini or groq (overrides LLM_PROVIDER)",
+    ),
 ) -> None:
     """Find the other wordings each concept is written in.
 
@@ -301,6 +440,7 @@ def enrich_aliases(
     the cache and see the plan for free.
     """
     _setup_logging()
+    apply_llm_provider(provider)
     from src.pipelines import aliases as al
 
     concepts = al.catalog_concepts()
@@ -332,9 +472,10 @@ def resolve_nodes(
 ) -> None:
     """Resolve every mention in the corpus into canonical graph nodes.
 
-    Runs between phase 1 and phase 2. Identity is a property of the whole
-    corpus -- knowing that عقل المرء is العقل needs العقل to have been seen
-    somewhere else -- so it cannot be settled while extracting one page.
+    Runs between phase 1 and phase 2. Parent links are a property of the whole
+    corpus -- hanging عقل المرء under العقل needs العقل to have been seen
+    somewhere else -- so they cannot be settled while extracting one page.
+    Both remain distinct nodes.
     """
     _setup_logging()
     from src.pipelines import resolve_pass

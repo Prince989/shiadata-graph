@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from src.extractors.chunkers import next_page_continues, page_prefix_and_starts, strip_folklib_footnotes
+from src.extractors.bihar_sources import extract_bihar_sources, is_ditto_source
+from src.extractors.chunkers import (
+    next_page_continues,
+    page_prefix_and_starts,
+    split_page_structure_ex,
+    strip_folklib_footnotes,
+)
 from src.pipelines.ontology import enforce_node_policy, semantic_nodes_of
 
 
@@ -53,10 +59,15 @@ def _resolve_quotes(quotes: list, existing_refs: list[str]) -> list[str]:
 
 
 def _upgrade_mention(existing: dict, other: dict) -> None:
+    from src.pipelines.grounding import prefer_evidence_span
+
     if float(other.get("salience") or 0) > float(existing.get("salience") or 0):
         existing["salience"] = other.get("salience")
-    if not str(existing.get("evidence") or "").strip():
-        existing["evidence"] = other.get("evidence") or ""
+    existing["evidence"] = prefer_evidence_span(
+        str(existing.get("text") or other.get("text") or ""),
+        str(existing.get("evidence") or ""),
+        str(other.get("evidence") or ""),
+    )
 
 
 def norm_marker(marker: str) -> str:
@@ -106,6 +117,9 @@ class OpenHadith:
     quotes_seed: list = field(default_factory=list)
     kitab: str = ""
     bab: str = ""
+    is_encyclopedic: bool = False
+    source_book: str = ""
+    source_books: list[str] = field(default_factory=list)
 
     def append_slice(
         self,
@@ -119,8 +133,18 @@ class OpenHadith:
         proposed: list[str] | None = None,
         mentions: list | None = None,
         quotes: list | None = None,
+        is_encyclopedic: bool = False,
+        source_book: str = "",
+        source_books: list[str] | None = None,
     ) -> None:
         self.page_end = locator
+        if is_encyclopedic:
+            self.is_encyclopedic = True
+        if source_book and not self.source_book:
+            self.source_book = source_book
+        for sb in source_books or []:
+            if sb and sb not in self.source_books:
+                self.source_books.append(sb)
         if arabic:
             self.arabic.append(arabic)
         if fa:
@@ -149,7 +173,7 @@ class OpenHadith:
         _extend_unique(self.quotes_seed, quotes, lambda q: str(q.get("text") or ""))
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "marker": self.marker,
             "page_start": self.page_start,
             "page_end": self.page_end,
@@ -164,7 +188,13 @@ class OpenHadith:
             "quotes_seed": self.quotes_seed,
             "kitab": self.kitab,
             "bab": self.bab,
+            "is_encyclopedic": self.is_encyclopedic,
         }
+        if self.source_book:
+            out["source_book"] = self.source_book
+        if self.source_books:
+            out["source_books"] = list(self.source_books)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict) -> OpenHadith:
@@ -189,6 +219,9 @@ class OpenHadith:
             quotes_seed=list(data.get("quotes_seed") or []),
             kitab=str(data.get("kitab") or ""),
             bab=str(data.get("bab") or ""),
+            is_encyclopedic=bool(data.get("is_encyclopedic")),
+            source_book=str(data.get("source_book") or ""),
+            source_books=list(data.get("source_books") or []),
         )
 
     def assemble(self) -> dict:
@@ -202,7 +235,7 @@ class OpenHadith:
             self.mentions_seed, matn, self.ravis_seed, quotes=self.quotes_seed
         )
         refs = _resolve_quotes(self.quotes_seed, self.quran_refs_seed)
-        return {
+        payload = {
             "marker": self.marker,
             "locator": span_locator(self.page_start, self.page_end),
             "page_start": self.page_start,
@@ -227,7 +260,16 @@ class OpenHadith:
             # The book's own classification. Authored by Kulayni, not inferred.
             "kitab": self.kitab,
             "bab": self.bab,
+            "is_encyclopedic": self.is_encyclopedic,
+            # Per-page Arabic fragments for chunked exhaustive MentionsFill.
+            "arabic_pages": [p for p in self.arabic if p],
         }
+        if self.source_book or self.source_books:
+            payload["source_book"] = self.source_book or self.source_books[0]
+            payload["source_books"] = list(
+                self.source_books or ([self.source_book] if self.source_book else [])
+            )
+        return payload
 
 
 def _slice_from_item(
@@ -236,11 +278,30 @@ def _slice_from_item(
     locator: str,
     item: dict,
     quran_refs: list[str] | None = None,
+    *,
+    extract_source_book: bool = False,
+    prev_source: tuple[str, list[str]] | None = None,
 ) -> dict:
+    arabic = body or str(item.get("hadith") or "")
+    source_book = ""
+    source_books: list[str] = []
+    if extract_source_book:
+        det_primary, det_all = extract_bihar_sources(arabic)
+        if det_primary:
+            source_book = det_primary
+            source_books = det_all
+        elif prev_source and prev_source[0] and is_ditto_source(arabic):
+            source_book = prev_source[0]
+            source_books = list(prev_source[1] or [prev_source[0]])
+        else:
+            llm_src = re.sub(r"\s+", " ", str(item.get("source_book") or "").strip())
+            if llm_src:
+                source_book = llm_src
+                source_books = [llm_src]
     return {
         "marker": token,
         "locator": locator,
-        "arabic": body or str(item.get("hadith") or ""),
+        "arabic": arabic,
         "fa": str(item.get("hadith_fa") or ""),
         "en": str(item.get("hadith_en") or ""),
         "ravis": list(item.get("ravis") or []),
@@ -249,6 +310,9 @@ def _slice_from_item(
         "mentions": [m for m in (item.get("mentions") or []) if isinstance(m, dict)],
         "quotes": [q for q in (item.get("quotes") or []) if isinstance(q, dict)],
         "quran_refs": list(quran_refs or []),
+        "is_encyclopedic": bool(item.get("is_encyclopedic")),
+        "source_book": source_book,
+        "source_books": source_books,
     }
 
 
@@ -267,6 +331,9 @@ def _single(slice_: dict, locator: str, kitab: str = "", bab: str = "") -> dict:
         slice_.get("proposed_nodes"),
         slice_.get("mentions"),
         slice_.get("quotes"),
+        is_encyclopedic=slice_.get("is_encyclopedic", False),
+        source_book=str(slice_.get("source_book") or ""),
+        source_books=list(slice_.get("source_books") or []),
     )
     return buf.assemble()
 
@@ -279,6 +346,10 @@ def consume_page(
     next_text: str | None,
     quran_refs: dict[str, list[str]] | None = None,
     section: tuple[str, str] | None = None,
+    *,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
+    prev_source: tuple[str, list[str], str, str] | None = None,
 ) -> tuple[list[dict], OpenHadith | None]:
     """Apply lookahead markers; return complete hadiths and the open buffer.
 
@@ -290,11 +361,25 @@ def consume_page(
     kitab, bab = section or ("", "")
     text = strip_folklib_footnotes(text)
     next_text = strip_folklib_footnotes(next_text) if next_text else next_text
-    leading, starts = page_prefix_and_starts(text)
+    leading, starts, ends_in_hadith = split_page_structure_ex(
+        text, kitab, bab, split_commentary=split_commentary
+    )
     buf = buffer
+    last_src_book, last_src_books, last_kitab, last_bab = (
+        prev_source if prev_source is not None else ("", [], kitab, bab)
+    )
+    if buf and (buf.source_book or buf.source_books):
+        last_src_book = buf.source_book or buf.source_books[0]
+        last_src_books = list(buf.source_books or [last_src_book])
+        last_kitab, last_bab = buf.kitab, buf.bab
 
     if buf and leading:
         item = match_gemini_item(gemini_items, "continuation")
+        cont_src = (
+            re.sub(r"\s+", " ", str(item.get("source_book") or "").strip())
+            if extract_source_book
+            else ""
+        )
         # A continuation fragment is the second half of a narration, and it
         # carries observations the first page could not: the matn it quotes, the
         # people it names, and often the isnad's tail. Passing only the
@@ -310,20 +395,47 @@ def consume_page(
             quran_refs=refs.get("continuation"),
             mentions=[m for m in (item.get("mentions") or []) if isinstance(m, dict)],
             quotes=[q for q in (item.get("quotes") or []) if isinstance(q, dict)],
+            is_encyclopedic=bool(item.get("is_encyclopedic")),
+            source_book=cont_src,
+            source_books=[cont_src] if cont_src else None,
         )
 
     if buf and starts:
         flushed.append(buf.assemble())
         buf = None
 
-    for i, (token, body) in enumerate(starts):
+    for i, (token, body, item_kitab, item_bab) in enumerate(starts):
+        if (item_kitab, item_bab) != (last_kitab, last_bab):
+            last_src_book = ""
+            last_src_books = []
+            last_kitab, last_bab = item_kitab, item_bab
         item = match_gemini_item(gemini_items, token)
-        slice_ = _slice_from_item(token, body, locator, item, refs.get(token))
+        slice_ = _slice_from_item(
+            token,
+            body,
+            locator,
+            item,
+            refs.get(token),
+            extract_source_book=extract_source_book,
+            prev_source=(last_src_book, last_src_books) if last_src_book else None,
+        )
+        if extract_source_book:
+            last_src_book = str(slice_.get("source_book") or "")
+            last_src_books = list(slice_.get("source_books") or [])
         is_last = i == len(starts) - 1
-        hold = is_last and next_page_continues(next_text)
+        closed_by_struct = split_commentary and not ends_in_hadith
+        hold = (
+            is_last
+            and not closed_by_struct
+            and next_page_continues(next_text, split_commentary=split_commentary)
+        )
         if hold:
             buf = OpenHadith(
-                marker=token, page_start=locator, page_end=locator, kitab=kitab, bab=bab
+                marker=token,
+                page_start=locator,
+                page_end=locator,
+                kitab=item_kitab,
+                bab=item_bab,
             )
             buf.append_slice(
                 locator,
@@ -336,11 +448,17 @@ def consume_page(
                 slice_["proposed_nodes"],
                 slice_["mentions"],
                 slice_["quotes"],
+                is_encyclopedic=bool(slice_.get("is_encyclopedic")),
+                source_book=str(slice_.get("source_book") or ""),
+                source_books=list(slice_.get("source_books") or []),
             )
         else:
-            flushed.append(_single(slice_, locator, kitab, bab))
+            flushed.append(_single(slice_, locator, item_kitab, item_bab))
 
-    if not starts and buf and not next_page_continues(next_text):
+    if not starts and buf and (
+        (split_commentary and not ends_in_hadith)
+        or not next_page_continues(next_text, split_commentary=split_commentary)
+    ):
         flushed.append(buf.assemble())
         buf = None
 
@@ -353,18 +471,33 @@ def close_open_hadith_with_page(
     gemini_items: list[dict],
     buffer: OpenHadith,
     quran_refs: dict[str, list[str]] | None = None,
+    next_text: str | None = None,
+    *,
+    force_close: bool = True,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
 ) -> tuple[dict | None, OpenHadith | None]:
-    """Append only the leading continuation of `text` and close `buffer`.
+    """Append only the leading continuation of `text`.
 
-    Used by targeted `--page` runs: the next printed page is fetched solely to
-    finish a spanning hadith, without flushing that page's new numbered markers.
+    By default (`force_close=True`) always assembles — legacy single-lookahead.
+    With `force_close=False`, assembles only when a new numbered start begins on
+    this page or the following page does not continue the narration; otherwise
+    returns `(None, buffer)` so targeted `--page` can follow a multi-page span.
     """
     refs = quran_refs or {}
     text = strip_folklib_footnotes(text)
-    leading, starts = page_prefix_and_starts(text)
+    next_text = strip_folklib_footnotes(next_text) if next_text else next_text
+    leading, starts, ends_in_hadith = split_page_structure_ex(
+        text, split_commentary=split_commentary
+    )
     buf = buffer
     if leading:
         item = match_gemini_item(gemini_items, "continuation")
+        cont_src = (
+            re.sub(r"\s+", " ", str(item.get("source_book") or "").strip())
+            if extract_source_book
+            else ""
+        )
         buf.append_slice(
             locator,
             leading,
@@ -374,7 +507,15 @@ def close_open_hadith_with_page(
             quran_refs=refs.get("continuation"),
             mentions=[m for m in (item.get("mentions") or []) if isinstance(m, dict)],
             quotes=[q for q in (item.get("quotes") or []) if isinstance(q, dict)],
+            is_encyclopedic=bool(item.get("is_encyclopedic")),
+            source_book=cont_src,
+            source_books=[cont_src] if cont_src else None,
         )
-    # A numbered start on the next page means our open hadith ended before it.
-    # Always assemble here: this helper exists to finish the buffer, not hold it.
-    return buf.assemble(), None
+    if (
+        force_close
+        or starts
+        or (split_commentary and not ends_in_hadith)
+        or not next_page_continues(next_text, split_commentary=split_commentary)
+    ):
+        return buf.assemble(), None
+    return None, buf

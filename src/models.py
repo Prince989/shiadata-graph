@@ -49,6 +49,40 @@ class Mention(BaseModel):
     salience: float = Field(default=0.5, ge=0.0, le=1.0)
     evidence: str = ""
 
+    @field_validator("salience", mode="before")
+    @classmethod
+    def _parse_salience(cls, value: object) -> float:
+        """Qwen often emits high/medium/low instead of 0.0-1.0."""
+        if isinstance(value, bool):
+            return 0.9 if value else 0.3
+        if isinstance(value, (int, float)):
+            number = float(value)
+            if number > 1.0:
+                # Qwen often uses a 1-5 scale instead of 0-1.
+                if number <= 5.0:
+                    return round(number / 5.0, 4)
+                return 1.0
+            if number < 0.0:
+                return 0.0
+            return number
+        text = str(value or "").strip().lower().replace("_", " ")
+        words = {
+            "very high": 0.95,
+            "high": 0.9,
+            "primary": 0.9,
+            "medium": 0.6,
+            "moderate": 0.6,
+            "low": 0.3,
+            "secondary": 0.4,
+            "very low": 0.2,
+        }
+        if text in words:
+            return words[text]
+        try:
+            return float(text)
+        except ValueError:
+            return 0.5
+
     @field_validator("text")
     @classmethod
     def _clean_text(cls, value: str) -> str:
@@ -91,7 +125,9 @@ class HadithExtraction(BaseModel):
     semantic_nodes: list[SemanticNode] = Field(default_factory=list)
     proposed_nodes: list[str] = Field(default_factory=list)
     ravis: list[str] = Field(default_factory=list)
-
+    source_book: str = ""
+    source_books: list[str] = Field(default_factory=list)
+    is_encyclopedic: bool = Field(default=False, description="true ONLY if the matn explicitly enumerates a massive list (>5-15 items, attributes, or classes). Otherwise false.")
     # Mentions are required in the prompt and enforced at unify when the page
     # pass leaves them empty (HadithUnifyRequireTopics). A hard gate here used
     # to reject the entire page extract after 6 retries even when FA/ravis were
@@ -124,6 +160,14 @@ class HadithPageItem(BaseModel):
     quotes: list[QuotedSpan] = Field(default_factory=list)
     hadith_fa: str = ""
     hadith_en: str = ""
+    source_book: str = ""
+    is_encyclopedic: bool = Field(
+        default=False,
+        description=(
+            "true ONLY if the matn explicitly enumerates a massive list "
+            "(>10-15 items, attributes, or classes). Otherwise false."
+        ),
+    )
 
 
 class HadithPageExtraction(BaseModel):
@@ -159,6 +203,7 @@ class HadithUnify(BaseModel):
     semantic_nodes: list[SemanticNode] = Field(default_factory=list)
     proposed_nodes: list[str] = Field(default_factory=list)
     ravis: list[str] = Field(default_factory=list)
+    source_book: str = ""
 
     @field_validator("mentions")
     @classmethod
@@ -211,17 +256,75 @@ class MentionsFill(BaseModel):
         return cleaned
 
 
+class MentionsFillExhaustive(BaseModel):
+    """Encyclopedic MentionsFill: inventories may need dozens of mentions per chunk.
+
+    Used only when `is_encyclopedic` is set. Chunked across page fragments so
+    each call stays within Gemini structured-output limits. Normal MentionsFill
+    stays capped at 12.
+    """
+
+    mentions: list[Mention] = Field(min_length=2, max_length=80)
+
+    @field_validator("mentions")
+    @classmethod
+    def _dedupe_mentions(cls, value: list[Mention]) -> list[Mention]:
+        cleaned = _dedupe_mention_list(value)
+        if len(cleaned) < 2:
+            raise ValueError(
+                "need at least 2 mentions with text/type/salience/evidence"
+            )
+        return cleaned
+
+
+class CitedHadith(BaseModel):
+    """A narration Tabatabai quotes; not a CanonicalHadith.
+
+    `span` is the verbatim evidence from this unit (usually Persian).
+    `text_ar` / `text_fa` / `text_en` are the same narration in three
+    languages so a citation can meet a hadith payload later.
+    """
+
+    source_work: str = ""
+    speaker: str = ""
+    span: str = ""
+    text_ar: str = ""
+    text_fa: str = ""
+    text_en: str = ""
+
+
 class TafsirExtraction(BaseModel):
+    """What the tafsir pass asks Gemini for.
+
+    Field order is the JSON-schema property order. `tafsir_chunk` is gone: the
+    Folklib unit is already on disk. The model fills fluent Arabic, Persian,
+    and English of THIS unit, and three-language text on every cited hadith.
+
+    `core_concepts` / `referenced_hadith` are not requested. Resolve still
+    upcasts legacy payloads that have them.
+    """
+
     ayah_anchor: str
-    # Same mention channel as hadith, so tafsir and hadith resolve into ONE node
-    # space. Previously tafsir emitted free-text core_concepts that could never
-    # merge with a hadith node, which walled the two pipelines off from each
-    # other entirely.
     mentions: list[Mention] = Field(default_factory=list)
-    core_concepts: list[str] = Field(default_factory=list)
-    referenced_hadith: str = ""
-    summary_fa: str
-    tafsir_chunk: str
+    quotes: list[QuotedSpan] = Field(default_factory=list)
+    cited_hadiths: list[CitedHadith] = Field(default_factory=list)
+    tafsir_ar: str = ""
+    tafsir_fa: str = ""
+    tafsir_en: str = ""
+
+
+class TafsirReformation(BaseModel):
+    """On-disk translation unit. Not Phase 1: no mentions, quotes, or cited hadiths.
+
+    `source_lang` is `fa` or `ar`. Code copies the Folklib text into that
+    language field; the model writes only the other two.
+    """
+
+    locator: str = ""
+    source_lang: str = ""
+    tafsir_fa: str = ""
+    tafsir_ar: str = ""
+    tafsir_en: str = ""
 
 
 class HistoricalEvent(BaseModel):

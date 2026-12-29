@@ -32,6 +32,7 @@ from src.pipelines.prompts import (
     hadith_prompt,
     unify_prompt,
 )
+from src.pipelines.tafsir import finalize_payload as finalize_tafsir_payload
 from src.state_manager import ChunkStatus, StateManager
 
 logger = logging.getLogger(__name__)
@@ -70,23 +71,49 @@ def phase1_filename(source_path: str, locator: str, cid: str, marker: str = "") 
     return f"{stem}__{cid[:16]}.json"
 
 
-def hadith_system_extra(text: str) -> str:
-    tokens = [token for token, _ in split_hadith_page(text)]
+def hadith_system_extra(
+    text: str,
+    *,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
+) -> str:
+    tokens = [
+        token
+        for token, _ in split_hadith_page(text, split_commentary=split_commentary)
+    ]
     if not tokens:
-        return (
+        base = (
             "No numbered start was detected; this page is likely a continuation. "
             "Return hadiths with one continuation item (or more if the page still "
             "contains distinct narrations)."
         )
-    listed = ", ".join(tokens)
-    return (
-        f"Detected numbered starts on this page: {listed}. "
-        f"The hadiths array MUST include each of these {len(tokens)} numbered "
-        "narrations (plus a leading continuation item if the page starts mid-hadith). "
-        "Each numbered item is a SEPARATE claim. semantic_nodes for item N may use "
-        "only the matn of item N. Do not copy nodes from a neighbour or from a "
-        "kitab/bab heading."
-    )
+    else:
+        listed = ", ".join(tokens)
+        base = (
+            f"Detected numbered starts on this page: {listed}. "
+            f"The hadiths array MUST include each of these {len(tokens)} numbered "
+            "narrations (plus a leading continuation item if the page starts mid-hadith). "
+            "Each numbered item is a SEPARATE claim. semantic_nodes for item N may use "
+            "only the matn of item N. Do not copy nodes from a neighbour or from a "
+            "kitab/bab heading."
+        )
+    if split_commentary:
+        base += (
+            " Ignore Allama al-Majlisi's commentary blocks (e.g. بيان:, أقول:, توضيح:) "
+            "that follow a narration; extract only the narration itself."
+        )
+    if extract_source_book:
+        base += (
+            " For intermediary compilations (Bihar al-Anwar), populate optional "
+            "`source_book` (canonical Arabic book title) whenever a non-siglum primary "
+            "source book is named ANYWHERE—including opening headers with author "
+            "qualifiers (e.g. فضائل شهر رمضان للصدوق), inline prose citations "
+            "(e.g. روى في مقاتل الطالبيين), or ditto markers like منه : / ومنه : "
+            "when the preceding narration's source is visible on the page. Leave "
+            "`source_book` empty only when a standard siglum is already printed at "
+            "the start or when no book can be identified."
+        )
+    return base
 
 
 def schema_for(pipeline: str) -> type[BaseModel]:
@@ -112,9 +139,19 @@ UNIFY_BODY_BUDGET = 20_000
 
 
 
-def extract_hadith_page(agent: GeminiAgent, unit: ParsedUnit) -> dict:
+def extract_hadith_page(
+    agent: GeminiAgent,
+    unit: ParsedUnit,
+    *,
+    split_commentary: bool = False,
+    extract_source_book: bool = False,
+) -> dict:
     text = strip_folklib_footnotes(unit.text)
-    extra = hadith_system_extra(text)
+    extra = hadith_system_extra(
+        text,
+        split_commentary=split_commentary,
+        extract_source_book=extract_source_book,
+    )
     result = agent.complete_structured(
         f"Locator: {unit.locator}\n\nText:\n{text}",
         HadithPageExtraction,
@@ -139,7 +176,226 @@ def translation_incomplete(text: str) -> bool:
     return bool(_INCOMPLETE_TRANSLATION.search(value))
 
 
+# Inventory labels are short nouns (الخير و الشر و الايمان …). Sermons and
+# cosmic/Qur'anic coordination also use و, but those conjuncts are clauses or
+# short prose crumbs (بان له، من سمائه). Only consecutive *label-shaped*
+# conjuncts count; a 2-page cosmic list of 6–8 must not burn MentionsFill.
+_MAX_LIST_CONJUNCT_CHARS = 24
+_MAX_LIST_CONJUNCT_WORDS = 2
+_ENCYCLOPEDIC_STREAK = 12
+_ENCYCLOPEDIC_STREAK_SPANNED = 12
+# Free-tier guard: one encyclopedic hadith must not spend the whole day.
+_EXHAUSTIVE_MAX_CALLS = 20
+_EXHAUSTIVE_MAX_MENTIONS = 160
+_EXHAUSTIVE_MAX_ROUNDS = 8
+
+# Folded clause / particle heads that never start an inventory label.
+_LIST_CONJUNCT_STOP = frozenset(
+    {
+        "ان",
+        "بان",
+        "فان",
+        "لان",
+        "من",
+        "في",
+        "على",
+        "عن",
+        "ثم",
+        "قد",
+        "لم",
+        "لا",
+        "ما",
+        "اذا",
+        "اذ",
+        "كان",
+        "يكون",
+        "قال",
+        "قيل",
+        "هذا",
+        "هذه",
+        "ذلك",
+        "تلك",
+        "هو",
+        "هي",
+        "هم",
+        "هن",
+        "له",
+        "لها",
+        "لهم",
+        "به",
+        "بها",
+        "بهم",
+    }
+)
+
+
+def _is_inventory_label(chunk: str) -> bool:
+    """True for short noun-like و-conjuncts, not sermon / cosmic crumbs."""
+    words = chunk.split()
+    if not (1 <= len(words) <= _MAX_LIST_CONJUNCT_WORDS):
+        return False
+    if len(chunk) > _MAX_LIST_CONJUNCT_CHARS:
+        return False
+    if words[0] in _LIST_CONJUNCT_STOP:
+        return False
+    return True
+
+
+def _short_list_streak(folded: str) -> int:
+    """Longest consecutive run of inventory-shaped و-conjuncts."""
+    best = 0
+    cur = 0
+    for part in folded.split(" و "):
+        chunk = part.strip()
+        if not chunk:
+            continue
+        if _is_inventory_label(chunk):
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
+
+
+def looks_encyclopedic(payload: dict) -> bool:
+    """Structural detector for inventory matns (exhaustive MentionsFill).
+
+    Does NOT trust the page LLM's `is_encyclopedic` flag alone — a false
+    positive there costs dozens of Gemini calls. Requires a consecutive
+    streak of short و-linked *labels* (hosts-of-intellect shape), not a
+    sermon that coordinates creation nouns or Qur'anic phrases.
+    """
+    from src.pipelines.morphology import fold
+
+    matn = str(payload.get("hadith") or "")
+    folded = fold(matn)
+    if not folded.strip():
+        return False
+    streak = _short_list_streak(folded)
+    pages = [p for p in (payload.get("arabic_pages") or []) if str(p).strip()]
+    n_pages = len(pages)
+    if n_pages == 0 and payload.get("page_start") != payload.get("page_end"):
+        n_pages = 2
+    if streak >= _ENCYCLOPEDIC_STREAK:
+        return True
+    if n_pages >= 2 and streak >= _ENCYCLOPEDIC_STREAK_SPANNED:
+        return True
+    return False
+
+
+def _matn_chunks_for_exhaustive(payload: dict) -> list[str]:
+    pages = [str(p).strip() for p in (payload.get("arabic_pages") or []) if str(p).strip()]
+    if pages:
+        return pages
+    arabic = str(payload.get("hadith") or "")
+    if not arabic:
+        return []
+    if len(arabic) <= UNIFY_BODY_BUDGET:
+        return [arabic]
+    step = 6000
+    return [arabic[i : i + step] for i in range(0, len(arabic), step)]
+
+
+def _exhaustive_mentions_fill(agent: GeminiAgent, payload: dict, label: str) -> list[dict]:
+    """Chunked + multi-round MentionsFill for encyclopedic inventories.
+
+    Uses the proven MentionsFill schema (max 12) in rounds so Gemini structured
+    output stays valid while we accumulate dozens–hundreds of list items.
+    """
+    from src.agents.errors import ProviderServerError, StructuredOutputError
+    from src.pipelines.grounding import ground_mentions
+
+    chunks = _matn_chunks_for_exhaustive(payload)
+    if not chunks:
+        chunks = [str(payload.get("hadith") or "")]
+    merged = list(payload.get("mentions") or [])
+    system = mentions_fill_prompt(is_exhaustive=True)
+    calls = 0
+    stop = False
+    for i, chunk in enumerate(chunks):
+        if stop:
+            break
+        stagnant = 0
+        for round_i in range(_EXHAUSTIVE_MAX_ROUNDS):
+            if calls >= _EXHAUSTIVE_MAX_CALLS:
+                logger.warning(
+                    "exhaustive MentionsFill %s hit call budget %s; stopping at %s mentions",
+                    label,
+                    _EXHAUSTIVE_MAX_CALLS,
+                    len(merged),
+                )
+                stop = True
+                break
+            if len(merged) >= _EXHAUSTIVE_MAX_MENTIONS:
+                logger.info(
+                    "exhaustive MentionsFill %s reached mention cap %s",
+                    label,
+                    _EXHAUSTIVE_MAX_MENTIONS,
+                )
+                stop = True
+                break
+            known = [str(m.get("text") or "") for m in merged if m.get("text")]
+            known_preview = ", ".join(known[-40:]) if known else "(none yet)"
+            prompt = (
+                f"Arabic hadith fragment {i + 1}/{len(chunks)}, "
+                f"extraction round {round_i + 1}.\n"
+                f"Already extracted (do NOT repeat these texts): {known_preview}\n\n"
+                f"{chunk}\n\n"
+                "Return the NEXT batch of distinct enumerated items still missing "
+                "from the list above. Prefer up to 12 new mentions this round."
+            )
+            try:
+                filled = agent.complete_structured(
+                    prompt,
+                    MentionsFill,
+                    system=system,
+                )
+            except (StructuredOutputError, ProviderServerError) as exc:
+                raise StructuredOutputError(
+                    f"exhaustive mentions fill failed for {label} "
+                    f"(fragment {i + 1}/{len(chunks)} round {round_i + 1}): {exc}"
+                ) from exc
+            calls += 1
+            before = len(merged)
+            merged = _merge_mentions(
+                merged, [m.model_dump() for m in filled.mentions]
+            )
+            gained = len(merged) - before
+            logger.info(
+                "exhaustive MentionsFill %s fragment %s/%s round %s -> +%s (total %s, calls %s)",
+                label,
+                i + 1,
+                len(chunks),
+                round_i + 1,
+                gained,
+                len(merged),
+                calls,
+            )
+            if gained == 0:
+                stagnant += 1
+                if stagnant >= 2:
+                    break
+            else:
+                stagnant = 0
+    grounded, dropped = ground_mentions(
+        merged,
+        str(payload.get("hadith") or ""),
+        payload.get("ravis"),
+        quotes=payload.get("quotes"),
+    )
+    if dropped:
+        logger.info(
+            "exhaustive MentionsFill %s grounded drop %s",
+            label,
+            len(dropped),
+        )
+    return grounded
+
+
 def needs_enrichment(payload: dict) -> bool:
+    if looks_encyclopedic(payload):
+        return True
     if payload.get("page_start") != payload.get("page_end"):
         return True
     if translation_incomplete(str(payload.get("hadith_fa") or "")):
@@ -156,7 +412,9 @@ def needs_enrichment(payload: dict) -> bool:
     return False
 
 
-def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
+def unify_assembled_hadith(
+    agent: GeminiAgent, payload: dict, *, extract_source_book: bool = False
+) -> dict:
     """Fill/repair FA/EN/mentions/ravis; always refresh ravis on multi-page.
 
     Truncated page translations (`...` / ادامه) and multi-page stubs are
@@ -164,11 +422,18 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
     are missing, MentionsFill runs first. Soft unify then fills the rest.
     When topics stay missing after MentionsFill, failure is raised so the
     runner marks ERROR instead of writing hollow PROCESSED files.
+
+    Encyclopedic inventories (`is_encyclopedic` / heuristic) use chunked
+    MentionsFill so page prefer-3-8 does not permanently truncate long lists.
     """
     from src.agents.errors import ProviderServerError, StructuredOutputError
 
     payload = dict(payload)
     payload["hadith"] = strip_folklib_footnotes(str(payload.get("hadith") or ""))
+    # Structural only. Page LLM `is_encyclopedic` is not trusted for the
+    # expensive MentionsFill path (false positives burned the free tier).
+    is_exhaustive = looks_encyclopedic(payload)
+    payload["is_encyclopedic"] = is_exhaustive
     if not needs_enrichment(payload):
         return remap_hadith_payload(payload)
     arabic = str(payload.get("hadith") or "")
@@ -177,25 +442,30 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
         body = arabic
     else:
         body = arabic[:UNIFY_BODY_BUDGET]
+
     topic_count = len(payload.get("mentions") or []) + len(semantic_nodes_of(payload))
-    need_topics = topic_count < 1
+    need_topics = topic_count < 1 or is_exhaustive
+
     label = payload.get("marker") or payload.get("locator")
 
     if need_topics:
         try:
-            filled = agent.complete_structured(
-                f"Arabic hadith:\n{body}",
-                MentionsFill,
-                system=mentions_fill_prompt(),
-            )
+            if is_exhaustive:
+                payload["mentions"] = _exhaustive_mentions_fill(agent, payload, str(label))
+            else:
+                filled = agent.complete_structured(
+                    f"Arabic hadith:\n{body}",
+                    MentionsFill,
+                    system=mentions_fill_prompt(is_exhaustive=False),
+                )
+                payload["mentions"] = _merge_mentions(
+                    payload.get("mentions"),
+                    [m.model_dump() for m in filled.mentions],
+                )
         except (StructuredOutputError, ProviderServerError) as exc:
             raise StructuredOutputError(
                 f"mentions fill failed for {label}: {exc}"
             ) from exc
-        payload["mentions"] = _merge_mentions(
-            payload.get("mentions"),
-            [m.model_dump() for m in filled.mentions],
-        )
         payload = remap_hadith_payload(payload)
         if not (payload.get("mentions") or []):
             raise StructuredOutputError(
@@ -205,8 +475,16 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
             return payload
 
     # Topics present (or MentionsFill already ran): soft unify for FA/EN/ravis.
+    # Do not pass is_exhaustive here — exhaustiveness is MentionsFill's job.
     schema = HadithUnify
-    system = unify_prompt(require_topics=False)
+    need_source_book = extract_source_book and not str(
+        payload.get("source_book") or ""
+    ).strip()
+    system = unify_prompt(
+        require_topics=False,
+        is_exhaustive=False,
+        extract_source_book=need_source_book,
+    )
     try:
         result = agent.complete_structured(
             f"Isnad / opening:\n{head}\n\nMatn:\n{body}",
@@ -227,7 +505,9 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
     out = dict(payload)
     if result.ravis:
         out["ravis"] = list(result.ravis)
-    if result.mentions:
+    if result.mentions and not is_exhaustive:
+        # Encyclopedic lists are already filled exhaustively; soft unify must
+        # not collapse them by merging a short re-summarization.
         out["mentions"] = _merge_mentions(
             payload.get("mentions"), [m.model_dump() for m in result.mentions]
         )
@@ -255,6 +535,12 @@ def unify_assembled_hadith(agent: GeminiAgent, payload: dict) -> dict:
         or translation_incomplete(str(payload.get("hadith_en") or ""))
     ):
         out["hadith_en"] = result.hadith_en
+    if not str(out.get("source_book") or "").strip():
+        llm_src = re.sub(r"\s+", " ", str(getattr(result, "source_book", "") or "").strip())
+        if llm_src:
+            out["source_book"] = llm_src
+            if not out.get("source_books"):
+                out["source_books"] = [llm_src]
     out = remap_hadith_payload(out)
     if need_topics and not (out.get("mentions") or []):
         raise StructuredOutputError(
@@ -278,8 +564,13 @@ def _merge_mentions(existing, extra) -> list[dict]:
             continue
         if float(item.get("salience") or 0) > float(current.get("salience") or 0):
             current["salience"] = item.get("salience")
-        if not str(current.get("evidence") or "").strip():
-            current["evidence"] = item.get("evidence") or ""
+        from src.pipelines.grounding import prefer_evidence_span
+
+        current["evidence"] = prefer_evidence_span(
+            key[0],
+            str(current.get("evidence") or ""),
+            str(item.get("evidence") or ""),
+        )
     return list(merged.values())
 
 
@@ -304,6 +595,7 @@ def persist_complete_hadith(
     status: ChunkStatus = ChunkStatus.PROCESSED_PHASE1,
     error: str | None = None,
     force: bool = False,
+    day_report=None,
 ) -> str:
     """Write one complete narration and upsert it as an embeddable Phase 1 chunk.
 
@@ -344,6 +636,10 @@ def persist_complete_hadith(
             ]
         )
     state.mark(cid, status, payload=payload, error=error)
+    if status == ChunkStatus.PROCESSED_PHASE1 and day_report is not None:
+        record = getattr(day_report, "record_hadith", None)
+        if callable(record):
+            record(source_path, payload)
     logger.info(
         "phase1 hadith %s %s %s",
         status.value,
@@ -362,10 +658,15 @@ def process_unit(
     unit: ParsedUnit,
     output_dir: Path,
     min_chars: int,
+    force: bool = False,
 ) -> ChunkStatus:
     cid = chunk_id(book_id, unit.locator, unit.text)
     existing = state.get_chunk(cid)
-    if existing and existing.status not in {ChunkStatus.PENDING, ChunkStatus.ERROR}:
+    if (
+        not force
+        and existing
+        and existing.status not in {ChunkStatus.PENDING, ChunkStatus.ERROR}
+    ):
         return existing.status
 
     if should_skip(unit.text, min_chars):
@@ -381,6 +682,8 @@ def process_unit(
     payload = result.model_dump()
     if pipeline == "hadith":
         payload = remap_hadith_payload(payload)
+    elif pipeline == "tafsir":
+        payload = finalize_tafsir_payload(unit, payload)
     dest = output_dir / book_id
     dest.mkdir(parents=True, exist_ok=True)
     (dest / phase1_filename(unit.source_path, unit.locator, cid)).write_text(
